@@ -54,7 +54,13 @@ func (e *WoWNotRunningError) Error() string {
 }
 
 func NewRecorder(ctx context.Context, fileChan chan string, host, pass string) (*Recorder, error) {
-	client, err := goobs.New(host, goobs.WithPassword(pass))
+	var client *goobs.Client
+	var err error
+	if pass == "" {
+		client, err = goobs.New(host)
+	} else {
+		client, err = goobs.New(host, goobs.WithPassword(pass))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -347,9 +353,6 @@ func loadConfig() *config {
 	}
 
 	pw := os.Getenv("OBS_WS_PASS")
-	if pw == "" {
-		panic("OBS_WS_PASS must be defined in env vars")
-	}
 
 	wowPath := os.Getenv("WOW_INSTALL_PATH")
 	if wowPath == "" {
