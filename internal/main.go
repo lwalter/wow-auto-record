@@ -68,6 +68,9 @@ func NewRecorder(ctx context.Context, fileChan chan string, host, pass string) (
 func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 	slog.Debug("spawning", "logPath", logPath)
 	r.startIdx = 0
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -98,7 +101,7 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 			}
 			r.isRecording = false
 			return nil
-		default:
+		case <-ticker.C:
 			file, err := os.Open(logPath)
 			if err != nil {
 				slog.Info(err.Error())
@@ -145,7 +148,6 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 				return err
 			}
 			file.Close()
-			time.Sleep(1 * time.Second)
 		}
 	}
 }
