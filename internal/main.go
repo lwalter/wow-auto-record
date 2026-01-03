@@ -42,7 +42,7 @@ type LogWatcher struct {
 	Curr     string
 	FileChan chan string
 	ctx      context.Context
-	start    time.Time
+	start    *time.Time
 }
 
 type WoWNotRunningError struct {
@@ -216,7 +216,7 @@ func NewLogWatcher(ctx context.Context, path string) *LogWatcher {
 		FileChan: make(chan string),
 		Curr:     "",
 		ctx:      ctx,
-		start:    time.Now(),
+		start:    nil,
 	}
 }
 
@@ -243,7 +243,13 @@ func (t *LogWatcher) SetLogPath() error {
 
 	if !found {
 		t.Logpath = ""
+		t.start = nil
 		return &WoWNotRunningError{Message: "WowClassic.exe or WoW.exe not running"}
+	}
+
+	if t.start == nil {
+		now := time.Now()
+		t.start = &now
 	}
 
 	t.Logpath = filepath.Join(t.Basepath, flavor, "Logs")
