@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/andreykaipov/goobs"
+	"github.com/mitchellh/go-ps"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -20,104 +23,316 @@ type config struct {
 	ObsWsHost      string
 	ObsWsPass      string
 	WowInstallPath string
+	LogLevel       slog.Level
 }
 
 type Recorder struct {
-	FileChan chan string
-	log      *slog.Logger
-	ctx      context.Context
+	FileChan    chan string
+	ctx         context.Context
+	obsClient   *goobs.Client
+	startIdx    int
+	isRecording bool
+	isRunning   bool
+	// TODO add mutex?
 }
 
 type LogWatcher struct {
-	log      *slog.Logger
+	Basepath string
 	Logpath  string
 	Curr     string
 	FileChan chan string
 	ctx      context.Context
+	start    time.Time
 }
 
-func NewRecorder(ctx context.Context, log *slog.Logger, fileChan chan string) *Recorder {
+type WoWNotRunningError struct {
+	Message string
+}
+
+func (e *WoWNotRunningError) Error() string {
+	return e.Message
+}
+
+func NewRecorder(ctx context.Context, fileChan chan string, host, pass string) (*Recorder, error) {
+	client, err := goobs.New(host, goobs.WithPassword(pass))
+	if err != nil {
+		return nil, err
+	}
 	return &Recorder{
-		FileChan: fileChan,
-		ctx:      ctx,
-		log:      log,
+		obsClient: client,
+		FileChan:  fileChan,
+		ctx:       ctx,
+	}, nil
+}
+
+func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
+	slog.Debug("spawning", "logPath", logPath)
+	r.startIdx = 0
+	for {
+		select {
+		case <-r.ctx.Done():
+			slog.Debug("global context cancel, shutting down file watcher")
+			if r.isRecording {
+				slog.Info("stopping recording", "idx", r.startIdx)
+				out, err := r.stopRecord()
+				if err != nil {
+					slog.Error(err.Error())
+				}
+				if out != "" {
+					slog.Info("saved file", "out", out)
+				}
+			}
+			r.isRecording = false
+			return nil
+		case <-ctx.Done():
+			slog.Debug("new goroutine being spawned, shutting down file watcher")
+			if r.isRecording {
+				slog.Info("stopping recording", "idx", r.startIdx)
+				out, err := r.stopRecord()
+				if err != nil {
+					slog.Error(err.Error())
+				}
+				if out != "" {
+					slog.Info("saved file", "out", out)
+				}
+			}
+			r.isRecording = false
+			return nil
+		default:
+			file, err := os.Open(logPath)
+			if err != nil {
+				slog.Info(err.Error())
+				r.isRecording = false
+				return err
+			}
+			defer file.Close()
+			scanner := bufio.NewScanner(file)
+
+			idx := 0
+			for scanner.Scan() {
+				idx += 1
+				if r.startIdx != 0 && idx < r.startIdx {
+					continue
+				}
+				line := scanner.Text()
+				if !r.isRecording {
+					if strings.Contains(line, "ENCOUNTER_START") {
+						r.startIdx = idx
+						slog.Info("starting recording", "idx", r.startIdx, "line", line)
+						err := r.startRecord()
+						if err != nil {
+							slog.Error(err.Error())
+						}
+						r.isRecording = true
+					}
+				} else {
+					if strings.Contains(line, "ENCOUNTER_END") {
+						r.startIdx = idx
+						slog.Info("stopping recording", "idx", r.startIdx, "line", line)
+						out, err := r.stopRecord()
+						if err != nil {
+							slog.Error(err.Error())
+						}
+						if out != "" {
+							slog.Info("saved file", "out", out)
+						}
+						r.isRecording = false
+					}
+				}
+			}
+
+			if err := scanner.Err(); err != nil {
+				return err
+			}
+			file.Close()
+			time.Sleep(1 * time.Second)
+		}
 	}
 }
 
+func (r *Recorder) startRecord() error {
+	resp, err := r.obsClient.Record.StartRecord()
+	fmt.Printf("%s\n", resp)
+	return err
+}
+
+func (r *Recorder) stopRecord() (string, error) {
+	stopResp, err := r.obsClient.Record.StopRecord()
+	if err != nil {
+		return "", err
+	}
+
+	return stopResp.OutputPath, nil
+}
+
 func (r *Recorder) Record() error {
+	defer r.obsClient.Disconnect()
+	var g errgroup.Group
+	var fwCtx context.Context
+	var cancel context.CancelFunc
+
 	for {
 		select {
-		case log := <-r.FileChan:
-			r.log.Info("got new log", "log", log)
+		case logPath := <-r.FileChan:
+			slog.Debug("got new log", "log", logPath)
+			if r.isRunning {
+				slog.Debug("halting file watcher")
+				cancel()
+				if err := g.Wait(); err != nil {
+					// Be resilient to log files being deleted while running
+					slog.Error(err.Error())
+				}
+				r.isRunning = false
+			}
+			fwCtx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			g.Go(func() error {
+				return r.Spawn(fwCtx, logPath)
+			})
+			r.isRunning = true
 		case <-r.ctx.Done():
-			r.log.Info("shutting down Recorder")
+			slog.Debug("shutting down Recorder")
+			if err := g.Wait(); err != nil {
+				return err
+			}
+			r.isRunning = false
 			return nil
 		}
 	}
 }
 
-func NewLogWatcher(ctx context.Context, log *slog.Logger, path string) *LogWatcher {
+func NewLogWatcher(ctx context.Context, path string) *LogWatcher {
 	return &LogWatcher{
-		Logpath:  filepath.Join(fmt.Sprintf("%s/_retail_/Logs/", path)),
+		Basepath: path,
+		Logpath:  "",
 		FileChan: make(chan string),
 		Curr:     "",
 		ctx:      ctx,
-		log:      log,
+		start:    time.Now(),
 	}
 }
 
-func (t *LogWatcher) Watch() error {
-	t.log.Info("starting watcher")
-	files, err := os.ReadDir(t.Logpath)
+func (t *LogWatcher) SetLogPath() error {
+	procs, err := ps.Processes()
 	if err != nil {
-		// TODO how to handle errors, probably an err channel
-		t.log.Error(err.Error())
 		return err
 	}
+
+	var flavor string
+	found := false
+	for _, p := range procs {
+		procName := strings.ToLower(p.Executable())
+		if strings.Contains(procName, "wowclassic.exe") {
+			found = true
+			flavor = "_classic_"
+			break
+		} else if strings.EqualFold(procName, "wow.exe") {
+			found = true
+			flavor = "_retail_"
+			break
+		}
+	}
+
+	if !found {
+		t.Logpath = ""
+		return &WoWNotRunningError{Message: "WowClassic.exe or WoW.exe not running"}
+	}
+
+	t.Logpath = filepath.Join(t.Basepath, flavor, "Logs")
+	return nil
+}
+
+func (t *LogWatcher) GetActiveLog() (os.DirEntry, error) {
+	files, err := os.ReadDir(t.Logpath)
+	if err != nil {
+		slog.Error(err.Error())
+		return nil, err
+	}
+
+	combatLogs := []os.DirEntry{}
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		} else if !strings.Contains(file.Name(), "WoWCombatLog") {
+			continue
+		}
+		info, err := file.Info()
+		if err != nil {
+			continue
+		}
+		if t.start.After(info.ModTime()) {
+			continue
+		}
+
+		combatLogs = append(combatLogs, file)
+	}
+
+	if len(combatLogs) == 0 {
+		return nil, nil
+	}
+
+	sort.Slice(combatLogs, func(i, j int) bool {
+		iInfo, err := combatLogs[i].Info()
+		if err != nil {
+			slog.Error(err.Error())
+		}
+
+		jInfo, err := combatLogs[j].Info()
+		if err != nil {
+			slog.Error(err.Error())
+		}
+
+		return iInfo.ModTime().Before(jInfo.ModTime())
+	})
+
+	return combatLogs[len(combatLogs)-1], nil
+}
+
+func (t *LogWatcher) Watch() error {
+	slog.Info("starting watcher", "logpath", t.Logpath)
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		combatLogs := []os.DirEntry{}
 		select {
 		case <-ticker.C:
-			for _, file := range files {
-				if file.IsDir() {
+			// Probably fine to have this in the main execution path for reloading log files
+			// I don't think this is too sensitive to latency for completion
+			var notRunningErr *WoWNotRunningError
+			err := t.SetLogPath()
+			if err != nil {
+				if errors.As(err, &notRunningErr) {
+					slog.Debug("wow is not running, continuing", "err", err.Error())
 					continue
-				} else if !strings.Contains(file.Name(), "WoWCombatLog") {
-					continue
+				} else {
+					slog.Error(err.Error())
+					return err
 				}
-				combatLogs = append(combatLogs, file)
+			}
+			mostRecent, err := t.GetActiveLog()
+			if err != nil {
+				// TODO how to handle errors, probably an err channel
+				slog.Error(err.Error())
+				return err
+			} else if mostRecent == nil {
+				continue
 			}
 
-			sort.Slice(combatLogs, func(i, j int) bool {
-				iInfo, err := combatLogs[i].Info()
-				if err != nil {
-					t.log.Error(err.Error())
-				}
+			fullPath := filepath.Join(t.Logpath, mostRecent.Name())
 
-				jInfo, err := combatLogs[j].Info()
-				if err != nil {
-					t.log.Error(err.Error())
-				}
-
-				return iInfo.ModTime().Before(jInfo.ModTime())
-			})
-
-			mostRecent := combatLogs[len(combatLogs)-1].Name()
 			if t.Curr == "" {
-				t.log.Info("setting most recent", "t.curr", mostRecent)
-				t.Curr = mostRecent
+				slog.Debug("setting most recent", "t.curr", fullPath)
+				t.Curr = fullPath
 				t.FileChan <- t.Curr
-			} else if t.Curr != mostRecent {
-				t.log.Info("setting most recent", "t.curr", mostRecent)
-				t.Curr = mostRecent
+			} else if t.Curr != fullPath {
+				slog.Debug("setting most recent", "t.curr", fullPath)
+				t.Curr = fullPath
 				t.FileChan <- t.Curr
 			}
 
 		case <-t.ctx.Done():
-			t.log.Info("shutting down LogWatcher")
+			slog.Debug("shutting down LogWatcher")
 			return nil
 		}
 	}
@@ -139,46 +354,36 @@ func loadConfig() *config {
 		panic("WOW_INSTALL_PATH must be defined in env vars")
 	}
 
-	return &config{ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath}
-}
-
-func startRecord(client *goobs.Client) error {
-	_, err := client.Record.StartRecord()
-	return err
-}
-
-func stopRecord(client *goobs.Client) (string, error) {
-	stopResp, err := client.Record.StopRecord()
-	if err != nil {
-		return "", err
+	var level slog.Level
+	logLevel := os.Getenv("LOG_LEVEL")
+	if logLevel == "" {
+		logLevel = "info"
 	}
-
-	return stopResp.OutputPath, nil
+	level.UnmarshalText([]byte(logLevel))
+	fmt.Println(level)
+	return &config{ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level}
 }
 
 func main() {
 	config := loadConfig()
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	client, err := goobs.New(config.ObsWsHost, goobs.WithPassword(config.ObsWsPass))
-	if err != nil {
-		logger.Error(err.Error())
-		os.Exit(1)
-	}
-
-	defer client.Disconnect()
-
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.LogLevel}))
+	slog.SetDefault(logger)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 
-	lw := NewLogWatcher(ctx, logger, config.WowInstallPath)
-	recorder := NewRecorder(ctx, logger, lw.FileChan)
+	lw := NewLogWatcher(ctx, config.WowInstallPath)
+	recorder, err := NewRecorder(ctx, lw.FileChan, config.ObsWsHost, config.ObsWsPass)
+	if err != nil {
+		logger.Error(err.Error())
+		os.Exit(1)
+	}
 	g.Go(lw.Watch)
 	g.Go(recorder.Record)
 
 	<-ctx.Done()
 	if err := g.Wait(); err == nil {
-		logger.Info("final cleanup")
+		logger.Info("stopping")
 	} else {
 		logger.Error(err.Error())
 	}
