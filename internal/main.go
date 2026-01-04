@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/andreykaipov/goobs"
+	"github.com/andreykaipov/goobs/api/requests/record"
 	"github.com/mitchellh/go-ps"
 	"golang.org/x/sync/errgroup"
 )
@@ -39,6 +40,7 @@ type Recorder struct {
 	startIdx    int
 	isRecording bool
 	isRunning   bool
+	recordStart *time.Time
 	// TODO add mutex?
 }
 
@@ -100,39 +102,38 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 		select {
 		case <-r.ctx.Done():
 			slog.Debug("global context cancel, shutting down file watcher")
-			if r.isRecording {
-				slog.Info("stopping recording", "idx", r.startIdx)
-				out, err := r.stopRecord()
-				if err != nil {
-					slog.Error(err.Error())
-				}
-				if out != "" {
-					slog.Info("saved file", "out", out)
-				}
+			outPath, err := r.stopRecord()
+			if err != nil {
+				slog.Error(err.Error())
 			}
-			r.isRecording = false
+			if outPath != "" {
+				slog.Info("saved outfile", "outPath", outPath)
+			}
 			return nil
 		case <-ctx.Done():
 			slog.Debug("new goroutine being spawned, shutting down file watcher")
-			if r.isRecording {
-				slog.Info("stopping recording", "idx", r.startIdx)
-				out, err := r.stopRecord()
-				if err != nil {
-					slog.Error(err.Error())
-				}
-				if out != "" {
-					slog.Info("saved file", "out", out)
-				}
+			outPath, err := r.stopRecord()
+			if err != nil {
+				slog.Error(err.Error())
 			}
-			r.isRecording = false
+			if outPath != "" {
+				slog.Info("saved outfile", "outPath", outPath)
+			}
 			return nil
 		case <-ticker.C:
 			file, err := os.Open(logPath)
 			if err != nil {
 				slog.Info(err.Error())
-				r.isRecording = false
+				outPath, err := r.stopRecord()
+				if err != nil {
+					slog.Error(err.Error())
+				}
+				if outPath != "" {
+					slog.Info("saved outfile", "outPath", outPath)
+				}
 				return err
 			}
+
 			defer file.Close()
 			scanner := bufio.NewScanner(file)
 
@@ -149,26 +150,28 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 				}
 				if !r.isRecording {
 					if line.action == "ENCOUNTER_START" {
-						r.startIdx = idx
-						slog.Info("starting recording", "idx", r.startIdx, "line", line)
+						slog.Info("starting recording...")
 						err := r.startRecord()
 						if err != nil {
 							slog.Error(err.Error())
+							break
 						}
-						r.isRecording = true
+						slog.Info("started recording", "idx", r.startIdx, "line", line)
+						r.startIdx = idx
 					}
 				} else {
 					if line.action == "ENCOUNTER_END" {
-						r.startIdx = idx
-						slog.Info("stopping recording", "idx", r.startIdx, "line", line)
+						slog.Info("stopping recording")
 						out, err := r.stopRecord()
+						slog.Info("stopped recording", "idx", r.startIdx, "line", line)
 						if err != nil {
 							slog.Error(err.Error())
+							break
 						}
 						if out != "" {
 							slog.Info("saved file", "out", out)
 						}
-						r.isRecording = false
+						r.startIdx = idx
 					}
 				}
 			}
@@ -182,16 +185,28 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 }
 
 func (r *Recorder) startRecord() error {
-	resp, err := r.obsClient.Record.StartRecord()
-	fmt.Printf("%s\n", resp)
-	return err
+	_, err := r.obsClient.Record.StartRecord()
+	if err != nil {
+		return err
+	}
+	r.isRecording = true
+	now := time.Now()
+	r.recordStart = &now
+	return nil
 }
 
 func (r *Recorder) stopRecord() (string, error) {
-	stopResp, err := r.obsClient.Record.StopRecord()
-	if err != nil {
-		return "", err
+	var stopResp *record.StopRecordResponse
+	var err error
+	if r.isRecording {
+		slog.Info("stopping recording", "idx", r.startIdx)
+		stopResp, err = r.obsClient.Record.StopRecord()
+		if err != nil {
+			return "", err
+		}
 	}
+	r.isRecording = false
+	r.recordStart = nil
 
 	return stopResp.OutputPath, nil
 }
@@ -412,6 +427,7 @@ func main() {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
+
 	g.Go(lw.Watch)
 	g.Go(recorder.Record)
 
