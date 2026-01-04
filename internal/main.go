@@ -26,6 +26,12 @@ type config struct {
 	LogLevel       slog.Level
 }
 
+type Logline struct {
+	timestamp time.Time
+	boss      string
+	action    string
+}
+
 type Recorder struct {
 	FileChan    chan string
 	ctx         context.Context
@@ -51,6 +57,19 @@ type WoWNotRunningError struct {
 
 func (e *WoWNotRunningError) Error() string {
 	return e.Message
+}
+
+func NewLogline(log string) (*Logline, error) {
+	parts := strings.Fields(log)
+	if len(parts) < 5 {
+		return nil, errors.New("cannot create Logline struct from a line with less than five parts")
+	}
+	layout := "01/02/2006 15:04:05.000-7"
+	t, err := time.Parse(layout, fmt.Sprintf("%s %s", parts[0], parts[1]))
+	if err != nil {
+		return nil, err
+	}
+	return &Logline{boss: parts[4], action: parts[2], timestamp: t}, nil
 }
 
 func NewRecorder(ctx context.Context, fileChan chan string, host, pass string) (*Recorder, error) {
@@ -123,9 +142,13 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 				if r.startIdx != 0 && idx < r.startIdx {
 					continue
 				}
-				line := scanner.Text()
+				line, err := NewLogline(scanner.Text())
+				if err != nil {
+					slog.Error(err.Error())
+					continue
+				}
 				if !r.isRecording {
-					if strings.Contains(line, "ENCOUNTER_START") {
+					if line.action == "ENCOUNTER_START" {
 						r.startIdx = idx
 						slog.Info("starting recording", "idx", r.startIdx, "line", line)
 						err := r.startRecord()
@@ -135,7 +158,7 @@ func (r *Recorder) Spawn(ctx context.Context, logPath string) error {
 						r.isRecording = true
 					}
 				} else {
-					if strings.Contains(line, "ENCOUNTER_END") {
+					if line.action == "ENCOUNTER_END" {
 						r.startIdx = idx
 						slog.Info("stopping recording", "idx", r.startIdx, "line", line)
 						out, err := r.stopRecord()
