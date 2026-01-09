@@ -238,6 +238,8 @@ func (t *LogWatcher) Watch() error {
 	if err != nil {
 		return err
 	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
 	defer watcher.Close()
 
 	for {
@@ -347,7 +349,7 @@ func (t *LogWatcher) Watch() error {
 			return err
 		case <-t.ctx.Done():
 			return nil
-		default:
+		case <-ticker.C:
 			watchList := watcher.WatchList()
 			if len(watchList) > 1 {
 				return fmt.Errorf("watching multiple directories, unrecoverable: %s", strings.Join(watchList, ", "))
