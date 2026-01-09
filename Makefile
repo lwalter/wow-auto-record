@@ -38,3 +38,8 @@ clean:
 .PHONY: tidy
 tidy:
 	$(GO) mod tidy
+
+.PHONY: e2e
+e2e:
+	$(GO) run e2e_tests/tests.go --wait
+
