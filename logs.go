@@ -36,6 +36,7 @@ type LogWatcher struct {
 	ctx               context.Context
 	start             *time.Time
 	logfileOffset     int64
+	currlog           string
 	mu                sync.Mutex
 	logsizes          map[string]int64
 }
@@ -189,6 +190,25 @@ func (t *LogWatcher) GetLogPath() string {
 	return t.logpath
 }
 
+func (t *LogWatcher) GetCurrLogAndOffset() (string, int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.currlog, t.logfileOffset
+}
+
+func (t *LogWatcher) SetCurrLogAndOffset(log string, offset int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.currlog = log
+	t.logfileOffset = offset
+}
+
+func (t *LogWatcher) AddToCurrOffset(amount int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.logfileOffset += amount
+}
+
 func (t *LogWatcher) MonitorWoWProcess() error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -237,8 +257,10 @@ func (t *LogWatcher) Watch() error {
 
 			if event.Op == fsnotify.Create {
 				// For new files we can scan from the beginning
-				t.logfileOffset = 0
-				t.SetLogSize(filepath.Base(event.Name), 0)
+				filename := filepath.Base(event.Name)
+				slog.Debug("new file created", "path", filename)
+				t.SetCurrLogAndOffset(filename, 0)
+				t.SetLogSize(filename, 0)
 			} else if event.Op == fsnotify.Write && t.logfileOffset == 0 {
 				// In this case its a write to an existing combat log prior to this running
 				// so we can use the file size cache to determine where to seek to initially
@@ -254,7 +276,7 @@ func (t *LogWatcher) Watch() error {
 					continue
 				}
 
-				t.logfileOffset = initialSize
+				t.SetCurrLogAndOffset(fileInfo.Name(), initialSize)
 			}
 
 			file, err := os.Open(event.Name)
@@ -265,7 +287,8 @@ func (t *LogWatcher) Watch() error {
 
 			defer file.Close()
 
-			_, err = file.Seek(t.logfileOffset, io.SeekStart)
+			_, currOffset := t.GetCurrLogAndOffset()
+			_, err = file.Seek(currOffset, io.SeekStart)
 			if err != nil {
 				slog.Error("couldn't seek file, closing and continuing", "file", event.Name, "err", err.Error())
 				file.Close()
@@ -311,8 +334,9 @@ func (t *LogWatcher) Watch() error {
 				lineNumber++
 			}
 
-			t.logfileOffset += totalBytesRead
-			t.SetLogSize(file.Name(), t.logfileOffset)
+			filename := filepath.Base(event.Name)
+			t.AddToCurrOffset(totalBytesRead)
+			t.SetLogSize(filename, t.logfileOffset)
 
 			file.Close()
 
