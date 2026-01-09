@@ -131,7 +131,9 @@ func (t *LogWatcher) GetLogSize(path string) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if value, ok := t.logsizes[path]; ok {
+	filename := filepath.Base(path)
+
+	if value, ok := t.logsizes[filename]; ok {
 		return value
 	} else {
 		return -1
@@ -147,7 +149,8 @@ func (t *LogWatcher) SetLogSize(path string, size int64) error {
 		return err
 	}
 
-	t.logsizes[path] = fileInfo.Size()
+	filename := filepath.Base(path)
+	t.logsizes[filename] = fileInfo.Size()
 	return nil
 }
 
@@ -241,7 +244,8 @@ func (t *LogWatcher) GetCurrLogAndOffset() (string, int64) {
 func (t *LogWatcher) SetCurrLogAndOffset(log string, offset int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.currlog = log
+	filename := filepath.Base(log)
+	t.currlog = filename
 	t.logfileOffset = offset
 }
 
@@ -301,26 +305,29 @@ func (t *LogWatcher) Watch() error {
 
 			if event.Op == fsnotify.Create {
 				// For new files we can scan from the beginning
-				filename := filepath.Base(event.Name)
-				slog.Debug("new file created", "path", filename)
-				t.SetCurrLogAndOffset(filename, 0)
-				t.SetLogSize(filename, 0)
+				slog.Debug("new file created", "path", event.Name)
+				t.SetCurrLogAndOffset(event.Name, 0)
+				err := t.SetLogSize(event.Name, 0)
+				if err != nil {
+					slog.Error("couldn't set initial log size for new file", "file", event.Name, "err", err.Error())
+					continue
+				}
 			} else if event.Op == fsnotify.Write && t.logfileOffset == 0 {
 				// In this case its a write to an existing combat log prior to this running
 				// so we can use the file size cache to determine where to seek to initially
-				fileInfo, err := os.Stat(event.Name)
+				_, err := os.Stat(event.Name)
 				if err != nil {
 					slog.Error("couldn't stat file, continuing", "file", event.Name, "err", err.Error())
 					continue
 				}
 
-				initialSize := t.GetLogSize(fileInfo.Name())
+				initialSize := t.GetLogSize(event.Name)
 				if initialSize < 0 {
-					slog.Error("couldn't find file in cache, continuing", "file", fileInfo.Name())
+					slog.Error("couldn't find file in cache, continuing", "file", event.Name)
 					continue
 				}
 
-				t.SetCurrLogAndOffset(fileInfo.Name(), initialSize)
+				t.SetCurrLogAndOffset(event.Name, initialSize)
 			}
 
 			file, err := os.Open(event.Name)
@@ -378,9 +385,8 @@ func (t *LogWatcher) Watch() error {
 				lineNumber++
 			}
 
-			filename := filepath.Base(event.Name)
 			t.AddToCurrOffset(totalBytesRead)
-			t.SetLogSize(filename, t.logfileOffset)
+			t.SetLogSize(event.Name, t.logfileOffset)
 
 			file.Close()
 
