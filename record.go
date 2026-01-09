@@ -52,6 +52,12 @@ func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent,
 	}, nil
 }
 
+func (r *Recorder) DumpState() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return fmt.Sprintf("Recorder\n* Is recording: %t\n* Start time: %s\n", r.isRecording, r.recordStart)
+}
+
 func (r *Recorder) startRecord() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

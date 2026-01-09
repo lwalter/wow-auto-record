@@ -91,6 +91,42 @@ func NewLogWatcher(ctx context.Context, path string) *LogWatcher {
 	}
 }
 
+func (t *LogWatcher) DumpState() string {
+	base := t.GetBaseLogPath()
+	lp := t.GetLogPath()
+	dump := fmt.Sprintf("LogWatcher\n* Basepath: %s\n* Logpath: %s", base, lp)
+
+	start := t.GetWoWClientStartTime()
+	if start == nil {
+		dump = fmt.Sprintf("%s\n* Client start time: nil", dump)
+	} else {
+		dump = fmt.Sprintf("%s\n* Client start time: %s", dump, *start)
+	}
+	table := t.DumpTable()
+	if table == "" {
+		dump = fmt.Sprintf("%s\n* Log table: nil", dump)
+	} else {
+		dump = fmt.Sprintf("%s\n* Log table: \n%s", dump, table)
+	}
+
+	log, off := t.GetCurrLogAndOffset()
+	dump = fmt.Sprintf("%s\n* Current logfile and byte offset: %s %d", dump, log, off)
+
+	return dump
+}
+
+func (t *LogWatcher) DumpTable() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	contents := ""
+	for key, value := range t.logsizes {
+		row := fmt.Sprintf("%s = %d\n", key, value)
+		contents += row
+	}
+
+	return contents
+}
+
 func (t *LogWatcher) GetLogSize(path string) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -182,6 +218,12 @@ func (t *LogWatcher) SetLogPath() error {
 	}
 
 	return nil
+}
+
+func (t *LogWatcher) GetBaseLogPath() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.basepath
 }
 
 func (t *LogWatcher) GetLogPath() string {

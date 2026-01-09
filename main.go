@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -47,15 +48,37 @@ func main() {
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 
-	lw := NewLogWatcher(ctx, config.WowInstallPath)
-	recorder, err := NewRecorder(ctx, lw.RecordRequestChan, config.ObsWsHost, config.ObsWsPass)
+	watcher := NewLogWatcher(ctx, config.WowInstallPath)
+	recorder, err := NewRecorder(ctx, watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass)
 	if err != nil {
 		slog.Error("could not create recorder", "err", err.Error())
 		os.Exit(1)
 	}
 
-	g.Go(lw.MonitorWoWProcess)
-	g.Go(lw.Watch)
+	usr := make(chan os.Signal, 1)
+	signal.Notify(usr, syscall.SIGUSR1)
+
+	// Handle SIGUSR1 to dump internal state for troubleshooting
+	g.Go(func() error {
+		for {
+			select {
+			case sig := <-usr:
+				switch sig {
+				case syscall.SIGUSR1:
+					fmt.Println(watcher.DumpState())
+					fmt.Println(recorder.DumpState())
+				default:
+					slog.Debug("unknown signal", "signal", sig)
+				}
+			case <-ctx.Done():
+				slog.Debug("shutting down SIGUSR handler")
+				return nil
+			}
+		}
+	})
+
+	g.Go(watcher.MonitorWoWProcess)
+	g.Go(watcher.Watch)
 	g.Go(recorder.Record)
 
 	slog.Info("running wow-auto-record")
