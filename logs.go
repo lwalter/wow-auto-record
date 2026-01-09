@@ -1,0 +1,361 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/mitchellh/go-ps"
+)
+
+var (
+	ErrWoWNotRunning       = errors.New("wow client is not running")
+	ErrIncompatibleLogLine = errors.New("log line is not compatible for struct")
+)
+
+type Logline struct {
+	timestamp time.Time
+	boss      string
+	action    string
+}
+
+type LogWatcher struct {
+	basepath          string
+	logpath           string
+	RecordRequestChan chan RecordRequestEvent
+	ctx               context.Context
+	start             *time.Time
+	logfileOffset     int64
+	mu                sync.Mutex
+	logsizes          map[string]int64
+}
+
+func NewLogline(log string) (*Logline, error) {
+	if !strings.Contains(log, "ENCOUNTER_START") && !strings.Contains(log, "ENCOUNTER_END") {
+		return nil, ErrIncompatibleLogLine
+	}
+	parts := strings.Split(log, "  ")
+	if len(parts) < 2 {
+		return nil, ErrIncompatibleLogLine
+	}
+
+	layouts := []string{
+		"1/2/2006 15:04:05.000-8",
+		"1/02/2006 15:04:05.000-8",
+		"11/2/2006 15:04:05.000-8",
+		"11/02/2006 15:04:05.000-8",
+	}
+	var t *time.Time
+	for _, layout := range layouts {
+		parsed, err := time.Parse(layout, parts[0])
+		if err != nil {
+			slog.Debug("could not parse timestamp", "err", err)
+			continue
+		}
+		t = &parsed
+		break
+	}
+
+	if t == nil {
+		return nil, fmt.Errorf("could not parse timestamp from log: %s", log)
+	}
+
+	logline := &Logline{timestamp: *t}
+
+	parts = strings.Split(parts[1], "\"")
+	logline.boss = parts[1]
+	parts = strings.Split(parts[0], ",")
+	logline.action = parts[0]
+	return logline, nil
+}
+
+func NewLogWatcher(ctx context.Context, path string) *LogWatcher {
+	return &LogWatcher{
+		RecordRequestChan: make(chan RecordRequestEvent),
+		basepath:          path,
+		ctx:               ctx,
+		logpath:           "",
+		start:             nil,
+		logsizes:          make(map[string]int64),
+	}
+}
+
+func (t *LogWatcher) GetLogSize(path string) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if value, ok := t.logsizes[path]; ok {
+		return value
+	} else {
+		return -1
+	}
+}
+
+func (t *LogWatcher) SetLogSize(path string, size int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	fileInfo, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+
+	t.logsizes[path] = fileInfo.Size()
+	return nil
+}
+
+func (t *LogWatcher) GetWoWClientStartTime() *time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.start
+}
+
+func (t *LogWatcher) SetLogPath() error {
+	procs, err := ps.Processes()
+	if err != nil {
+		return err
+	}
+
+	var flavor string
+	found := false
+	for _, p := range procs {
+		procName := strings.ToLower(p.Executable())
+		if strings.Contains(procName, "wowclassic.exe") {
+			found = true
+			flavor = "_classic_"
+			break
+		} else if strings.EqualFold(procName, "wow.exe") {
+			found = true
+			flavor = "_retail_"
+			break
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !found {
+		t.logpath = ""
+		t.start = nil
+		return ErrWoWNotRunning
+	}
+
+	t.logpath = filepath.Join(t.basepath, flavor, "Logs")
+
+	if t.start == nil {
+		now := time.Now()
+		t.start = &now
+		// Populate cache of log file sizes, that way we can determine
+		// initial seek positions
+		files, err := os.ReadDir(t.logpath)
+		if err != nil {
+			return err
+		}
+
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+
+			if !strings.Contains(file.Name(), "WoWCombatLog") {
+				continue
+			}
+
+			fileInfo, err := file.Info()
+			if err != nil {
+				return err
+			}
+
+			t.logsizes[file.Name()] = fileInfo.Size()
+		}
+	}
+
+	return nil
+}
+
+func (t *LogWatcher) GetLogPath() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.logpath
+}
+
+func (t *LogWatcher) MonitorWoWProcess() error {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			err := t.SetLogPath()
+			if err != nil {
+				if errors.Is(err, ErrWoWNotRunning) {
+					break
+				} else {
+					slog.Error(err.Error())
+					return err
+				}
+			}
+
+		case <-t.ctx.Done():
+			slog.Debug("shutting down client process monitoring")
+			return nil
+		}
+	}
+}
+
+func (t *LogWatcher) Watch() error {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	defer watcher.Close()
+
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return nil
+			}
+
+			if !strings.Contains(event.Name, "WoWCombatLog") {
+				continue
+			}
+
+			if !slices.Contains([]fsnotify.Op{fsnotify.Create, fsnotify.Write}, event.Op) {
+				continue
+			}
+
+			if event.Op == fsnotify.Create {
+				// For new files we can scan from the beginning
+				t.logfileOffset = 0
+				t.SetLogSize(filepath.Base(event.Name), 0)
+			} else if event.Op == fsnotify.Write && t.logfileOffset == 0 {
+				// In this case its a write to an existing combat log prior to this running
+				// so we can use the file size cache to determine where to seek to initially
+				fileInfo, err := os.Stat(event.Name)
+				if err != nil {
+					slog.Error("couldn't stat file, continuing", "file", event.Name, "err", err.Error())
+					continue
+				}
+
+				initialSize := t.GetLogSize(fileInfo.Name())
+				if initialSize < 0 {
+					slog.Error("couldn't find file in cache, continuing", "file", fileInfo.Name())
+					continue
+				}
+
+				t.logfileOffset = initialSize
+			}
+
+			file, err := os.Open(event.Name)
+			if err != nil {
+				slog.Error("couldn't open file for reading, continuing", "file", event.Name, "err", err.Error())
+				continue
+			}
+
+			defer file.Close()
+
+			_, err = file.Seek(t.logfileOffset, io.SeekStart)
+			if err != nil {
+				slog.Error("couldn't seek file, closing and continuing", "file", event.Name, "err", err.Error())
+				file.Close()
+				continue
+			}
+
+			// Read lines looking for setinel actions
+			reader := bufio.NewReader(file)
+			lineNumber := 1
+			var totalBytesRead int64
+			for {
+				lineBytes, err := reader.ReadBytes('\n')
+				if err != nil {
+					if err != io.EOF {
+						slog.Error("error while reading file", "file", event.Name, "err", err.Error())
+					}
+
+					// break here to close the file regardless of EOF, might not be recoverable
+					break
+				}
+
+				totalBytesRead += int64(len(lineBytes))
+
+				line, err := NewLogline(string(lineBytes))
+				if err != nil {
+					if err == ErrIncompatibleLogLine {
+						continue
+					} else {
+						slog.Error("error while parsing log", "file", event.Name, "err", err.Error())
+						break
+					}
+				}
+
+				switch line.action {
+				case "ENCOUNTER_START":
+					t.RecordRequestChan <- RecordRequestStart
+				case "ENCOUNTER_END":
+					t.RecordRequestChan <- RecordRequestSave
+				default:
+					slog.Error("unknown action", "action", line.action)
+				}
+
+				lineNumber++
+			}
+
+			t.logfileOffset += totalBytesRead
+			t.SetLogSize(file.Name(), t.logfileOffset)
+
+			file.Close()
+
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return nil
+			}
+			return err
+		case <-t.ctx.Done():
+			return nil
+		default:
+			watchList := watcher.WatchList()
+			if len(watchList) > 1 {
+				return fmt.Errorf("watching multiple directories, unrecoverable: %s", strings.Join(watchList, ", "))
+			}
+			// Nothing is running or we have stopped a WoW client
+			if t.GetWoWClientStartTime() == nil {
+				// WoW client was likely stopped and we should remove the watchers
+				if len(watchList) > 0 {
+					slog.Debug("wow client stopped, removing log watcher")
+					watcher.Remove(watchList[0])
+					t.RecordRequestChan <- RecordRequestStop
+				}
+			} else {
+				if len(watchList) < 1 {
+					err = watcher.Add(t.GetLogPath())
+					if err != nil {
+						return err
+					}
+					slog.Debug("watching log dir", "Logpath", t.GetLogPath())
+				} else {
+					logpath := t.GetLogPath()
+					if watchList[0] != logpath {
+						watcher.Remove(watchList[0])
+						err = watcher.Add(logpath)
+						if err != nil {
+							return err
+						}
+
+						slog.Debug("changing watcher", "Logpath", t.GetLogPath(), "watchList[0]", watchList[0])
+					}
+				}
+			}
+		}
+	}
+}
