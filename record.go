@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,12 @@ type RecordRequestEvent struct {
 	boss      *string
 }
 
+type RecordingMetadata struct {
+	Start     time.Time `json:"start"`
+	Boss      string    `json:"boss"`
+	Recording string    `json:"recording"`
+}
+
 type Recorder struct {
 	RecordRequestChan chan RecordRequestEvent
 	ctx               context.Context
@@ -39,6 +46,7 @@ type Recorder struct {
 	isRecording       bool
 	recordingPath     string
 	recordStart       *time.Time
+	currRecording     *RecordingMetadata
 	mu                sync.Mutex
 }
 
@@ -87,12 +95,27 @@ func (r *Recorder) storeRecording(path string) error {
 		slog.Error(err.Error())
 		return err
 	}
-
 	slog.Debug("moved file to recording dir", "path", newPath)
+	r.currRecording.Recording = newPath
+
+	metaPath := filepath.Join(r.recordingPath, fmt.Sprintf(".meta_%s.json", r.currRecording.Start.Format("2006-01-02_15-04-05")))
+	file, err := os.Create(metaPath)
+	if err != nil {
+		slog.Error(err.Error())
+		return err
+	}
+	defer file.Close()
+	enc := json.NewEncoder(file)
+	if err := enc.Encode(r.currRecording); err != nil {
+		slog.Error(err.Error())
+		return err
+	}
+	slog.Debug("wrote metadata", "path", metaPath)
+
 	return nil
 }
 
-func (r *Recorder) startRecord() error {
+func (r *Recorder) startRecord(boss string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -118,6 +141,11 @@ func (r *Recorder) startRecord() error {
 	}
 	r.isRecording = true
 	now := time.Now()
+
+	r.currRecording = &RecordingMetadata{
+		Boss:  boss,
+		Start: now,
+	}
 	r.recordStart = &now
 	slog.Debug("started recording")
 	return nil
@@ -151,6 +179,7 @@ func (r *Recorder) stopRecord() (string, error) {
 	r.recordStart = nil
 
 	if stopResp != nil {
+		r.currRecording.Recording = stopResp.OutputPath
 		return stopResp.OutputPath, nil
 	}
 
@@ -165,7 +194,7 @@ func (r *Recorder) Record() error {
 		case event := <-r.RecordRequestChan:
 			switch event.eventType {
 			case RecordRequestStart:
-				err := r.startRecord()
+				err := r.startRecord(*event.boss)
 				if err != nil && err != ErrAlreadyInDesiredRecordingState {
 					slog.Error("error starting recording", "err", err.Error())
 				}
@@ -185,7 +214,7 @@ func (r *Recorder) Record() error {
 					r.storeRecording(output)
 				}
 			default:
-				return fmt.Errorf("unknown event code received: %d", event)
+				return fmt.Errorf("unknown event code received: %d", event.eventType)
 			}
 		case <-r.ctx.Done():
 			output, err := r.stopRecord()
