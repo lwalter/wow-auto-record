@@ -14,6 +14,7 @@ import (
 type config struct {
 	ObsWsHost      string
 	ObsWsPass      string
+	RecordingPath  string
 	WowInstallPath string
 	LogLevel       slog.Level
 }
@@ -33,13 +34,38 @@ func loadConfig() *config {
 		os.Exit(1)
 	}
 
+	recordingPath := os.Getenv("RECORDING_PATH")
+	if recordingPath == "" {
+		slog.Error("RECORDING_PATH must be defined in env vars")
+		os.Exit(1)
+	}
+
+	info, err := os.Stat(recordingPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			os.MkdirAll(recordingPath, 0o750)
+		} else {
+			slog.Error(err.Error())
+			os.Exit(1)
+		}
+	} else {
+		if !info.IsDir() {
+			slog.Error("RECORDING_PATH is not a directory")
+			os.Exit(1)
+		}
+	}
+
 	var level slog.Level
 	logLevel := os.Getenv("LOG_LEVEL")
 	if logLevel == "" {
 		logLevel = "info"
 	}
-	level.UnmarshalText([]byte(logLevel))
-	return &config{ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level}
+	err = level.UnmarshalText([]byte(logLevel))
+	if err != nil {
+		slog.Error("could not unmarshal LOG_LEVEL", "LOG_LEVEL", logLevel)
+		os.Exit(1)
+	}
+	return &config{ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level, RecordingPath: recordingPath}
 }
 
 func main() {
@@ -51,7 +77,7 @@ func main() {
 	g, ctx := errgroup.WithContext(ctx)
 
 	watcher := NewLogWatcher(ctx, config.WowInstallPath)
-	recorder, err := NewRecorder(ctx, watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass)
+	recorder, err := NewRecorder(ctx, watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
 	if err != nil {
 		slog.Error("could not create recorder", "err", err.Error())
 		os.Exit(1)

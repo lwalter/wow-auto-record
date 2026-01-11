@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -30,11 +32,12 @@ type Recorder struct {
 	ctx               context.Context
 	obsClient         *goobs.Client
 	isRecording       bool
+	recordingPath     string
 	recordStart       *time.Time
 	mu                sync.Mutex
 }
 
-func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent, host, pass string) (*Recorder, error) {
+func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent, host, pass, recordingPath string) (*Recorder, error) {
 	// TODO: make this resilient to OBS not being started yet
 	var client *goobs.Client
 	var err error
@@ -49,6 +52,7 @@ func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent,
 	return &Recorder{
 		obsClient:         client,
 		RecordRequestChan: recordRequestChan,
+		recordingPath:     recordingPath,
 		ctx:               ctx,
 	}, nil
 }
@@ -57,6 +61,30 @@ func (r *Recorder) DumpState() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return fmt.Sprintf("Recorder\n* Is recording: %t\n* Start time: %s\n", r.isRecording, r.recordStart)
+}
+
+func (r *Recorder) storeRecording(path string) error {
+	_, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			msg := "recording doesn't exist yet, we should wait?"
+			slog.Error(msg)
+			return errors.New(msg)
+		} else {
+			slog.Error(err.Error())
+			return err
+		}
+	}
+	filename := filepath.Base(path)
+	newPath := filepath.Join(r.recordingPath, filename)
+	err = os.Rename(path, newPath)
+	if err != nil {
+		slog.Error(err.Error())
+		return err
+	}
+
+	slog.Debug("moved file to recording dir", "path", newPath)
+	return nil
 }
 
 func (r *Recorder) startRecord() error {
@@ -142,14 +170,14 @@ func (r *Recorder) Record() error {
 				if err != nil {
 					slog.Error(err.Error())
 				} else {
-					slog.Debug("saved file", "output", output)
+					r.storeRecording(output)
 				}
 			case RecordRequestStop:
 				output, err := r.stopRecord()
 				if err != nil && err != ErrAlreadyInDesiredRecordingState {
 					slog.Error("error stopping recording", "err", err.Error())
 				} else if output != "" {
-					slog.Debug("saved file", "output", output)
+					r.storeRecording(output)
 				}
 			default:
 				return fmt.Errorf("unknown event code received: %d", event)
@@ -159,7 +187,7 @@ func (r *Recorder) Record() error {
 			if err != nil && err != ErrAlreadyInDesiredRecordingState {
 				slog.Error("error stopping recording", "err", err.Error())
 			} else if output != "" {
-				slog.Debug("saved file", "output", output)
+				r.storeRecording(output)
 			}
 			return nil
 		}
