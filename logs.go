@@ -372,9 +372,9 @@ func (t *LogWatcher) Watch() error {
 
 				switch line.action {
 				case "ENCOUNTER_START":
-					t.RecordRequestChan <- RecordRequestStart
+					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStart, boss: &line.boss}
 				case "ENCOUNTER_END":
-					t.RecordRequestChan <- RecordRequestSave
+					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestSave}
 				default:
 					slog.Error("unknown action", "action", line.action)
 				}
@@ -405,7 +405,7 @@ func (t *LogWatcher) Watch() error {
 				if len(watchList) > 0 {
 					slog.Debug("wow client stopped, removing log watcher")
 					watcher.Remove(watchList[0])
-					t.RecordRequestChan <- RecordRequestStop
+					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStop}
 				}
 			} else {
 				if len(watchList) < 1 {

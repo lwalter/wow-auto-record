@@ -19,13 +19,18 @@ var (
 	ErrNoOutputPathReturned           = errors.New("OBS did not return an output path")
 )
 
-type RecordRequestEvent int
+type RecordRequest int
 
 const (
-	RecordRequestStart RecordRequestEvent = iota
+	RecordRequestStart RecordRequest = iota
 	RecordRequestSave
 	RecordRequestStop
 )
+
+type RecordRequestEvent struct {
+	eventType RecordRequest
+	boss      *string
+}
 
 type Recorder struct {
 	RecordRequestChan chan RecordRequestEvent
@@ -158,7 +163,7 @@ func (r *Recorder) Record() error {
 	for {
 		select {
 		case event := <-r.RecordRequestChan:
-			switch event {
+			switch event.eventType {
 			case RecordRequestStart:
 				err := r.startRecord()
 				if err != nil && err != ErrAlreadyInDesiredRecordingState {
