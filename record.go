@@ -35,6 +35,7 @@ type Recorder struct {
 }
 
 func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent, host, pass string) (*Recorder, error) {
+	// TODO: make this resilient to OBS not being started yet
 	var client *goobs.Client
 	var err error
 	if pass == "" {

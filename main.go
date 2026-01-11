@@ -21,14 +21,16 @@ type config struct {
 func loadConfig() *config {
 	host := os.Getenv("OBS_WS_HOST")
 	if host == "" {
-		panic("OBS_WS_HOST must be defined in env vars")
+		slog.Error("OBS_WS_HOST must be defined in env vars")
+		os.Exit(1)
 	}
 
 	pw := os.Getenv("OBS_WS_PASS")
 
 	wowPath := os.Getenv("WOW_INSTALL_PATH")
 	if wowPath == "" {
-		panic("WOW_INSTALL_PATH must be defined in env vars")
+		slog.Error("WOW_INSTALL_PATH must be defined in env vars")
+		os.Exit(1)
 	}
 
 	var level slog.Level
@@ -65,8 +67,8 @@ func main() {
 			case sig := <-usr:
 				switch sig {
 				case syscall.SIGUSR1:
-					fmt.Println(watcher.DumpState())
-					fmt.Println(recorder.DumpState())
+					slog.Info(watcher.DumpState())
+					slog.Info(recorder.DumpState())
 				default:
 					slog.Debug("unknown signal", "signal", sig)
 				}
