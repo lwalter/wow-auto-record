@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,26 +24,39 @@ var (
 	ErrIncompatibleLogLine = errors.New("log line is not compatible for struct")
 )
 
+type Difficulty int
+
+const (
+	EncounterStart            = "ENCOUNTER_START"
+	EncounterEnd              = "ENCOUNTER_END"
+	Normal         Difficulty = iota + 13
+	Heroic
+	Mythic
+	LFR
+)
+
 type Logline struct {
-	timestamp time.Time
-	boss      string
-	action    string
+	timestamp  time.Time
+	boss       string
+	action     string
+	difficulty Difficulty
 }
 
 type LogWatcher struct {
-	basepath          string
-	logpath           string
-	RecordRequestChan chan RecordRequestEvent
-	ctx               context.Context
-	start             *time.Time
-	logfileOffset     int64
-	currlog           string
-	mu                sync.Mutex
-	logsizes          map[string]int64
+	basepath            string
+	logpath             string
+	RecordRequestChan   chan RecordRequestEvent
+	ctx                 context.Context
+	start               *time.Time
+	enabledDifficulties []Difficulty
+	logfileOffset       int64
+	currlog             string
+	mu                  sync.Mutex
+	logsizes            map[string]int64
 }
 
 func NewLogline(log string) (*Logline, error) {
-	if !strings.Contains(log, "ENCOUNTER_START") && !strings.Contains(log, "ENCOUNTER_END") {
+	if !strings.Contains(log, EncounterStart) && !strings.Contains(log, EncounterEnd) {
 		return nil, ErrIncompatibleLogLine
 	}
 	parts := strings.Split(log, "  ")
@@ -75,26 +89,40 @@ func NewLogline(log string) (*Logline, error) {
 
 	parts = strings.Split(parts[1], "\"")
 	logline.boss = parts[1]
-	parts = strings.Split(parts[0], ",")
-	logline.action = parts[0]
+	actionParts := strings.Split(parts[0], ",")
+	logline.action = actionParts[0]
+	difficultyParts := strings.Split(parts[2], ",")
+	difficulty, err := strconv.Atoi(difficultyParts[1])
+	if err != nil {
+		return nil, err
+	}
+	logline.difficulty = Difficulty(difficulty)
+
 	return logline, nil
 }
 
-func NewLogWatcher(ctx context.Context, path string) *LogWatcher {
+func NewLogWatcher(ctx context.Context, path string, enabledDifficulties []Difficulty) *LogWatcher {
 	return &LogWatcher{
-		RecordRequestChan: make(chan RecordRequestEvent),
-		basepath:          path,
-		ctx:               ctx,
-		logpath:           "",
-		start:             nil,
-		logsizes:          make(map[string]int64),
+		RecordRequestChan:   make(chan RecordRequestEvent),
+		enabledDifficulties: enabledDifficulties,
+		basepath:            path,
+		ctx:                 ctx,
+		logpath:             "",
+		start:               nil,
+		logsizes:            make(map[string]int64),
 	}
+}
+
+func (t *LogWatcher) IsEnabledDifficulty(difficulty Difficulty) bool {
+	return slices.Contains(t.enabledDifficulties, difficulty)
 }
 
 func (t *LogWatcher) DumpState() string {
 	base := t.GetBaseLogPath()
 	lp := t.GetLogPath()
 	dump := fmt.Sprintf("LogWatcher\n* Basepath: %s\n* Logpath: %s", base, lp)
+
+	dump = fmt.Sprintf("%s\n* Enabled difficulties: %d", dump, t.enabledDifficulties)
 
 	start := t.GetWoWClientStartTime()
 	if start == nil {
@@ -371,10 +399,18 @@ func (t *LogWatcher) Watch() error {
 				}
 
 				switch line.action {
-				case "ENCOUNTER_START":
-					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStart, boss: &line.boss}
-				case "ENCOUNTER_END":
-					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestSave}
+				case EncounterStart:
+					if t.IsEnabledDifficulty(line.difficulty) {
+						t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStart, boss: &line.boss, difficulty: &line.difficulty}
+					} else {
+						slog.Debug("not starting recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
+					}
+				case EncounterEnd:
+					if t.IsEnabledDifficulty(line.difficulty) {
+						t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestSave}
+					} else {
+						slog.Debug("not stopping recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
+					}
 				default:
 					slog.Error("unknown action", "action", line.action)
 				}

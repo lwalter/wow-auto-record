@@ -2,20 +2,23 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sync/errgroup"
 )
 
 type config struct {
-	ObsWsHost      string
-	ObsWsPass      string
-	RecordingPath  string
-	WowInstallPath string
-	LogLevel       slog.Level
+	ObsWsHost           string
+	ObsWsPass           string
+	RecordingPath       string
+	WowInstallPath      string
+	EnabledDifficulties []Difficulty
+	LogLevel            slog.Level
 }
 
 func loadConfig() *config {
@@ -54,6 +57,35 @@ func loadConfig() *config {
 		}
 	}
 
+	difficulties := os.Getenv("ENABLED_DIFFICULTIES")
+	enabled := []Difficulty{
+		Normal,
+		Heroic,
+		Mythic,
+		LFR,
+	}
+	if difficulties != "" {
+		enabled = []Difficulty{}
+		for part := range strings.SplitSeq(difficulties, ",") {
+			var current Difficulty
+			switch strings.ToLower(part) {
+
+			case "normal":
+				current = Normal
+			case "heroic":
+				current = Heroic
+			case "mythic":
+				current = Mythic
+			case "lfr":
+				current = LFR
+			default:
+				slog.Error("unknown difficulty", "value", part)
+
+			}
+			enabled = append(enabled, current)
+		}
+	}
+
 	var level slog.Level
 	logLevel := os.Getenv("LOG_LEVEL")
 	if logLevel == "" {
@@ -64,7 +96,11 @@ func loadConfig() *config {
 		slog.Error("could not unmarshal LOG_LEVEL", "LOG_LEVEL", logLevel)
 		os.Exit(1)
 	}
-	return &config{ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level, RecordingPath: recordingPath}
+	return &config{EnabledDifficulties: enabled, ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level, RecordingPath: recordingPath}
+}
+
+func (c *config) dumpState() string {
+	return fmt.Sprintf("Config \n* ObsWsHost: %s\n* RecordingPath: %s\n* WoWInstallPath: %s\nEnabledDifficulties: %v\n* LogLevel: %s", c.ObsWsHost, c.RecordingPath, c.WowInstallPath, c.EnabledDifficulties, c.LogLevel)
 }
 
 func main() {
@@ -75,7 +111,7 @@ func main() {
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 
-	watcher := NewLogWatcher(ctx, config.WowInstallPath)
+	watcher := NewLogWatcher(ctx, config.WowInstallPath, config.EnabledDifficulties)
 	recorder, err := NewRecorder(ctx, watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
 	if err != nil {
 		slog.Error("could not create recorder", "err", err.Error())
@@ -92,6 +128,7 @@ func main() {
 			case sig := <-usr:
 				switch sig {
 				case syscall.SIGUSR1:
+					slog.Info(config.dumpState())
 					slog.Info(watcher.DumpState())
 					slog.Info(recorder.DumpState())
 				default:

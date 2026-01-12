@@ -30,14 +30,16 @@ const (
 )
 
 type RecordRequestEvent struct {
-	eventType RecordRequest
-	boss      *string
+	eventType  RecordRequest
+	boss       *string
+	difficulty *Difficulty
 }
 
 type RecordingMetadata struct {
-	Start     time.Time `json:"start"`
-	Boss      string    `json:"boss"`
-	Recording string    `json:"recording"`
+	Start      time.Time  `json:"start"`
+	Boss       string     `json:"boss"`
+	Difficulty Difficulty `json:"difficulty"`
+	Recording  string     `json:"recording"`
 }
 
 type Recorder struct {
@@ -120,7 +122,7 @@ func (r *Recorder) initOBS() error {
 func (r *Recorder) DumpState() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return fmt.Sprintf("Recorder\n* Is recording: %t\n* Start time: %s\n", r.isRecording, r.recordStart)
+	return fmt.Sprintf("Recorder\n* OBSHost: %s\n* Is recording: %t\n* Start time: %s\n", r.obsHost, r.isRecording, r.recordStart)
 }
 
 func (r *Recorder) storeRecording(path string) error {
@@ -162,7 +164,7 @@ func (r *Recorder) storeRecording(path string) error {
 	return nil
 }
 
-func (r *Recorder) startRecord(boss string) error {
+func (r *Recorder) startRecord(event RecordRequestEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -194,8 +196,9 @@ func (r *Recorder) startRecord(boss string) error {
 	now := time.Now()
 
 	r.currRecording = &RecordingMetadata{
-		Boss:  boss,
-		Start: now,
+		Boss:       *event.boss,
+		Start:      now,
+		Difficulty: *event.difficulty,
 	}
 	r.recordStart = &now
 	slog.Debug("started recording")
@@ -253,7 +256,7 @@ func (r *Recorder) Record() error {
 		case event := <-r.RecordRequestChan:
 			switch event.eventType {
 			case RecordRequestStart:
-				err := r.startRecord(*event.boss)
+				err := r.startRecord(event)
 				if err != nil && err != ErrAlreadyInDesiredRecordingState {
 					slog.Error("error starting recording", "err", err.Error())
 				}
