@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -107,6 +106,7 @@ func main() {
 
 	g.Go(watcher.MonitorWoWProcess)
 	g.Go(watcher.Watch)
+	g.Go(recorder.MonitorOBS)
 	g.Go(recorder.Record)
 
 	slog.Info("running wow-auto-record")

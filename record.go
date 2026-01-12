@@ -18,6 +18,7 @@ import (
 var (
 	ErrAlreadyInDesiredRecordingState = errors.New("OBS is already in the desired state")
 	ErrNoOutputPathReturned           = errors.New("OBS did not return an output path")
+	ErrOBSNotRunning                  = errors.New("OBS is not running")
 )
 
 type RecordRequest int
@@ -43,6 +44,8 @@ type Recorder struct {
 	RecordRequestChan chan RecordRequestEvent
 	ctx               context.Context
 	obsClient         *goobs.Client
+	obsHost           string
+	obsPass           string
 	isRecording       bool
 	recordingPath     string
 	recordStart       *time.Time
@@ -51,23 +54,67 @@ type Recorder struct {
 }
 
 func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent, host, pass, recordingPath string) (*Recorder, error) {
-	// TODO: make this resilient to OBS not being started yet
-	var client *goobs.Client
-	var err error
-	if pass == "" {
-		client, err = goobs.New(host)
-	} else {
-		client, err = goobs.New(host, goobs.WithPassword(pass))
-	}
-	if err != nil {
-		return nil, err
-	}
 	return &Recorder{
-		obsClient:         client,
+		obsClient:         nil,
+		obsHost:           host,
+		obsPass:           pass,
 		RecordRequestChan: recordRequestChan,
 		recordingPath:     recordingPath,
 		ctx:               ctx,
 	}, nil
+}
+
+func (r *Recorder) MonitorOBS() error {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !r.isOBSRunning() {
+				err := r.initOBS()
+				if err != nil {
+					slog.Debug("could not initialize an OBS client", "err", err.Error())
+				}
+
+			}
+		case <-r.ctx.Done():
+			slog.Debug("shutting down OBS client monitoring")
+			return nil
+		}
+	}
+}
+
+func (r *Recorder) isOBSRunning() bool {
+	if r.obsClient == nil {
+		return false
+	}
+
+	_, err := r.obsClient.General.GetVersion()
+	if err != nil {
+		return false
+	}
+
+	return true
+}
+
+func (r *Recorder) initOBS() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var client *goobs.Client
+	var err error
+	if r.obsHost == "" {
+		client, err = goobs.New(r.obsHost)
+	} else {
+		client, err = goobs.New(r.obsHost, goobs.WithPassword(r.obsPass))
+	}
+	if err != nil {
+		r.obsClient = nil
+		return err
+	}
+
+	r.obsClient = client
+	slog.Debug("successfully initialized OBS client")
+	return nil
 }
 
 func (r *Recorder) DumpState() string {
@@ -124,6 +171,10 @@ func (r *Recorder) startRecord(boss string) error {
 		return ErrAlreadyInDesiredRecordingState
 	}
 
+	if !r.isOBSRunning() {
+		return ErrOBSNotRunning
+	}
+
 	_, err := r.obsClient.Record.StartRecord(&record.StartRecordParams{})
 	if err != nil {
 		return err
@@ -160,6 +211,10 @@ func (r *Recorder) stopRecord() (string, error) {
 		return "", ErrAlreadyInDesiredRecordingState
 	}
 
+	if !r.isOBSRunning() {
+		return "", ErrOBSNotRunning
+	}
+
 	stopResp, err := r.obsClient.Record.StopRecord()
 	if err != nil {
 		return "", err
@@ -187,7 +242,11 @@ func (r *Recorder) stopRecord() (string, error) {
 }
 
 func (r *Recorder) Record() error {
-	defer r.obsClient.Disconnect()
+	defer func() {
+		if r.isOBSRunning() {
+			r.obsClient.Disconnect()
+		}
+	}()
 
 	for {
 		select {
