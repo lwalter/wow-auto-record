@@ -59,30 +59,36 @@ func loadConfig() *config {
 
 	difficulties := os.Getenv("ENABLED_DIFFICULTIES")
 	enabled := []Difficulty{
-		Normal,
-		Heroic,
-		Mythic,
-		LFR,
+		RetailNormal,
+		RetailHeroic,
+		RetailMythic,
+		RetailLFR,
 	}
 	if difficulties != "" {
 		enabled = []Difficulty{}
 		for part := range strings.SplitSeq(difficulties, ",") {
-			var current Difficulty
 			switch strings.ToLower(part) {
 
 			case "normal":
-				current = Normal
+				enabled = append(enabled, []Difficulty{
+					RetailNormal,
+					ClassicNormal10,
+					ClassicNormal25,
+				}...)
 			case "heroic":
-				current = Heroic
+				enabled = append(enabled, []Difficulty{
+					RetailHeroic,
+					ClassicHeroic10,
+					ClassicHeroic25,
+				}...)
 			case "mythic":
-				current = Mythic
+				enabled = append(enabled, RetailMythic)
 			case "lfr":
-				current = LFR
+				enabled = append(enabled, RetailLFR)
 			default:
 				slog.Error("unknown difficulty", "value", part)
 
 			}
-			enabled = append(enabled, current)
 		}
 	}
 

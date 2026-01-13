@@ -27,12 +27,16 @@ var (
 type Difficulty int
 
 const (
-	EncounterStart            = "ENCOUNTER_START"
-	EncounterEnd              = "ENCOUNTER_END"
-	Normal         Difficulty = iota + 13
-	Heroic
-	Mythic
-	LFR
+	EncounterStart  = "ENCOUNTER_START"
+	EncounterEnd    = "ENCOUNTER_END"
+	ClassicNormal10 = 3
+	ClassicNormal25 = 4
+	ClassicHeroic10 = 5
+	ClassicHeroic25 = 6
+	RetailNormal    = 14
+	RetailHeroic    = 15
+	RetailMythic    = 16
+	RetailLFR       = 17
 )
 
 type Logline struct {
