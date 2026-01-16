@@ -262,6 +262,8 @@ func (r *Recorder) Record() error {
 				}
 
 			case RecordRequestSave:
+				// Kinda gross but an extra three seconds on the recording feels nice
+				time.Sleep(3 * time.Second)
 				output, err := r.stopRecord()
 				if err != nil {
 					slog.Error(err.Error())
@@ -270,8 +272,10 @@ func (r *Recorder) Record() error {
 				}
 			case RecordRequestStop:
 				output, err := r.stopRecord()
-				if err != nil && err != ErrAlreadyInDesiredRecordingState {
-					slog.Error("error stopping recording", "err", err.Error())
+				if err != nil {
+					if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
+						slog.Error("error stopping recording", "err", err.Error())
+					}
 				} else if output != "" {
 					r.storeRecording(output)
 				}
@@ -280,8 +284,10 @@ func (r *Recorder) Record() error {
 			}
 		case <-r.ctx.Done():
 			output, err := r.stopRecord()
-			if err != nil && err != ErrAlreadyInDesiredRecordingState {
-				slog.Error("error stopping recording", "err", err.Error())
+			if err != nil {
+				if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
+					slog.Error("error stopping recording", "err", err.Error())
+				}
 			} else if output != "" {
 				r.storeRecording(output)
 			}
