@@ -33,10 +33,12 @@ type RecordRequestEvent struct {
 	eventType  RecordRequest
 	boss       *string
 	difficulty *Difficulty
+	timestamp  time.Time
 }
 
 type RecordingMetadata struct {
 	Start      time.Time  `json:"start"`
+	End        time.Time  `json:"end"`
 	Boss       string     `json:"boss"`
 	Difficulty Difficulty `json:"difficulty"`
 	Recording  string     `json:"recording"`
@@ -50,7 +52,6 @@ type Recorder struct {
 	obsPass           string
 	isRecording       bool
 	recordingPath     string
-	recordStart       *time.Time
 	currRecording     *RecordingMetadata
 	mu                sync.Mutex
 }
@@ -122,10 +123,10 @@ func (r *Recorder) initOBS() error {
 func (r *Recorder) DumpState() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return fmt.Sprintf("Recorder\n* OBSHost: %s\n* Is recording: %t\n* Start time: %s\n", r.obsHost, r.isRecording, r.recordStart)
+	return fmt.Sprintf("Recorder\n* OBSHost: %s\n* Is recording: %t\n", r.obsHost, r.isRecording)
 }
 
-func (r *Recorder) storeRecording(path string) error {
+func (r *Recorder) storeRecording(path string, stopTime time.Time) error {
 	_, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -137,6 +138,21 @@ func (r *Recorder) storeRecording(path string) error {
 			return err
 		}
 	}
+
+	r.currRecording.End = stopTime
+
+	if r.currRecording.End.Sub(r.currRecording.Start) < 3*time.Second {
+		// Likely a reset, we should discard the recording
+		err := os.Remove(path)
+		if err != nil {
+			slog.Error("log is < 3 seconds, but could not delete recording", "err", err.Error())
+			return err
+		}
+
+		r.currRecording = nil
+		return nil
+	}
+
 	filename := filepath.Base(path)
 	newPath := filepath.Join(r.recordingPath, filename)
 	err = os.Rename(path, newPath)
@@ -160,6 +176,8 @@ func (r *Recorder) storeRecording(path string) error {
 		return err
 	}
 	slog.Debug("wrote metadata", "path", metaPath)
+
+	r.currRecording = nil
 
 	return nil
 }
@@ -193,19 +211,17 @@ func (r *Recorder) startRecord(event RecordRequestEvent) error {
 		}
 	}
 	r.isRecording = true
-	now := time.Now()
 
 	r.currRecording = &RecordingMetadata{
 		Boss:       *event.boss,
-		Start:      now,
+		Start:      event.timestamp,
 		Difficulty: *event.difficulty,
 	}
-	r.recordStart = &now
 	slog.Debug("started recording")
 	return nil
 }
 
-func (r *Recorder) stopRecord() (string, error) {
+func (r *Recorder) stopRecord(doWait bool) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -216,6 +232,11 @@ func (r *Recorder) stopRecord() (string, error) {
 
 	if !r.isOBSRunning() {
 		return "", ErrOBSNotRunning
+	}
+
+	if doWait {
+		// Kinda gross but an extra three seconds on the recording feels nice
+		time.Sleep(3 * time.Second)
 	}
 
 	stopResp, err := r.obsClient.Record.StopRecord()
@@ -234,7 +255,6 @@ func (r *Recorder) stopRecord() (string, error) {
 	}
 
 	r.isRecording = false
-	r.recordStart = nil
 
 	if stopResp != nil {
 		r.currRecording.Recording = stopResp.OutputPath
@@ -262,34 +282,32 @@ func (r *Recorder) Record() error {
 				}
 
 			case RecordRequestSave:
-				// Kinda gross but an extra three seconds on the recording feels nice
-				time.Sleep(3 * time.Second)
-				output, err := r.stopRecord()
+				output, err := r.stopRecord(true)
 				if err != nil {
 					slog.Error(err.Error())
 				} else {
-					r.storeRecording(output)
+					r.storeRecording(output, event.timestamp)
 				}
 			case RecordRequestStop:
-				output, err := r.stopRecord()
+				output, err := r.stopRecord(false)
 				if err != nil {
 					if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
 						slog.Error("error stopping recording", "err", err.Error())
 					}
 				} else if output != "" {
-					r.storeRecording(output)
+					r.storeRecording(output, event.timestamp)
 				}
 			default:
 				return fmt.Errorf("unknown event code received: %d", event.eventType)
 			}
 		case <-r.ctx.Done():
-			output, err := r.stopRecord()
+			output, err := r.stopRecord(false)
 			if err != nil {
 				if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
 					slog.Error("error stopping recording", "err", err.Error())
 				}
 			} else if output != "" {
-				r.storeRecording(output)
+				r.storeRecording(output, time.Now())
 			}
 			return nil
 		}

@@ -405,13 +405,21 @@ func (t *LogWatcher) Watch() error {
 				switch line.action {
 				case EncounterStart:
 					if t.IsEnabledDifficulty(line.difficulty) {
-						t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStart, boss: &line.boss, difficulty: &line.difficulty}
+						t.RecordRequestChan <- RecordRequestEvent{
+							eventType:  RecordRequestStart,
+							boss:       &line.boss,
+							difficulty: &line.difficulty,
+							timestamp:  line.timestamp,
+						}
 					} else {
 						slog.Debug("not starting recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
 					}
 				case EncounterEnd:
 					if t.IsEnabledDifficulty(line.difficulty) {
-						t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestSave}
+						t.RecordRequestChan <- RecordRequestEvent{
+							eventType: RecordRequestSave,
+							timestamp: line.timestamp,
+						}
 					} else {
 						slog.Debug("not stopping recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
 					}
@@ -445,7 +453,10 @@ func (t *LogWatcher) Watch() error {
 				if len(watchList) > 0 {
 					slog.Debug("wow client stopped, removing log watcher")
 					watcher.Remove(watchList[0])
-					t.RecordRequestChan <- RecordRequestEvent{eventType: RecordRequestStop}
+					t.RecordRequestChan <- RecordRequestEvent{
+						eventType: RecordRequestStop,
+						timestamp: time.Now(),
+					}
 				}
 			} else {
 				if len(watchList) < 1 {
