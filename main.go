@@ -2,72 +2,132 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/adrg/xdg"
 	"golang.org/x/sync/errgroup"
+	"gopkg.in/yaml.v3"
 )
 
 type config struct {
-	ObsWsHost           string
-	ObsWsPass           string
-	RecordingPath       string
-	WowInstallPath      string
-	EnabledDifficulties []Difficulty
-	LogLevel            slog.Level
+	ObsWsHost           string       `yaml:"obs_websocket_host"`
+	ObsWsPass           string       `yaml:"obs_websocket_password"`
+	RecordingPath       string       `yaml:"recording_path"`
+	WowInstallPath      string       `yaml:"wow_install_path"`
+	EnabledDifficulties []Difficulty `yaml:"enabled_difficulties"`
+	LogLevel            slog.Level   `yaml:"log_level"`
 }
 
-func loadConfig() *config {
-	host := os.Getenv("OBS_WS_HOST")
-	if host == "" {
-		slog.Error("OBS_WS_HOST must be defined in env vars")
-		os.Exit(1)
+func (c *config) MarshalYAML() (any, error) {
+	out := map[string]any{}
+
+	if c.ObsWsHost != "" {
+		out["obs_websocket_host"] = c.ObsWsHost
+	} else {
+		out["obs_websocket_host"] = ""
+	}
+	if c.ObsWsPass != "" {
+		out["obs_websocket_password"] = c.ObsWsPass
+	} else {
+		out["obs_websocket_password"] = ""
+	}
+	if c.WowInstallPath != "" {
+		out["wow_install_path"] = c.WowInstallPath
+	} else {
+		out["wow_install_path"] = ""
+	}
+	if c.RecordingPath != "" {
+		out["recording_path"] = c.RecordingPath
+	} else {
+		out["recording_path"] = ""
 	}
 
-	pw := os.Getenv("OBS_WS_PASS")
+	difficulties := []string{}
+	for _, difficulty := range c.EnabledDifficulties {
+		switch difficulty {
+		case RetailNormal, ClassicNormal10, ClassicNormal25:
+			difficulties = append(difficulties, "normal")
+		case RetailHeroic, ClassicHeroic10, ClassicHeroic25:
+			difficulties = append(difficulties, "heroic")
+		case RetailMythic:
+			difficulties = append(difficulties, "mythic")
+		case RetailLFR:
+			difficulties = append(difficulties, "lfr")
+		}
+	}
+	out["enabled_difficulties"] = difficulties
 
-	wowPath := os.Getenv("WOW_INSTALL_PATH")
-	if wowPath == "" {
-		slog.Error("WOW_INSTALL_PATH must be defined in env vars")
-		os.Exit(1)
+	out["log_level"] = strings.ToLower(c.LogLevel.String())
+
+	return out, nil
+}
+
+func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
+	var config map[string]any
+
+	if err := unmarshal(&config); err != nil {
+		return err
 	}
 
-	recordingPath := os.Getenv("RECORDING_PATH")
-	if recordingPath == "" {
-		slog.Error("RECORDING_PATH must be defined in env vars")
-		os.Exit(1)
+	host, ok := config["obs_websocket_host"]
+	if !ok {
+		return errors.New("missing obs_websocket_host")
+	}
+	c.ObsWsHost = host.(string)
+
+	pass, ok := config["obs_websocket_password"]
+	if !ok {
+		return errors.New("missing obs_websocket_password")
+	}
+	c.ObsWsPass = pass.(string)
+
+	wow_install_path, ok := config["wow_install_path"]
+	if !ok {
+		return errors.New("missing wow_install_path")
+	}
+	c.WowInstallPath = wow_install_path.(string)
+
+	installDirInfo, err := os.Stat(c.WowInstallPath)
+	if err != nil {
+		return err
+	} else {
+		if !installDirInfo.IsDir() {
+			return errors.New("recording_path is not a directory")
+		}
 	}
 
-	info, err := os.Stat(recordingPath)
+	recordingPath, ok := config["recording_path"]
+	if !ok {
+		return errors.New("missing recording_path")
+	}
+	c.RecordingPath = recordingPath.(string)
+
+	info, err := os.Stat(c.RecordingPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			os.MkdirAll(recordingPath, 0o750)
+			os.MkdirAll(c.RecordingPath, 0o750)
 		} else {
-			slog.Error(err.Error())
-			os.Exit(1)
+			return err
 		}
 	} else {
 		if !info.IsDir() {
-			slog.Error("RECORDING_PATH is not a directory")
-			os.Exit(1)
+			return errors.New("recording_path is not a directory")
 		}
 	}
 
-	difficulties := os.Getenv("ENABLED_DIFFICULTIES")
-	enabled := []Difficulty{
-		RetailNormal,
-		RetailHeroic,
-		RetailMythic,
-		RetailLFR,
-	}
-	if difficulties != "" {
-		enabled = []Difficulty{}
-		for part := range strings.SplitSeq(difficulties, ",") {
-			switch strings.ToLower(part) {
+	enabled := []Difficulty{}
+	difficulties, ok := config["enabled_difficulties"]
+	switch v := difficulties.(type) {
+	case []string, []any:
+		for _, difficulty := range v.([]any) {
+			switch strings.ToLower(difficulty.(string)) {
 
 			case "normal":
 				enabled = append(enabled, []Difficulty{
@@ -86,23 +146,73 @@ func loadConfig() *config {
 			case "lfr":
 				enabled = append(enabled, RetailLFR)
 			default:
-				slog.Error("unknown difficulty", "value", part)
-
+				return fmt.Errorf("unknown difficulty %s", difficulty)
 			}
+		}
+	default:
+		return errors.New("unknown type for enabled_difficulties")
+	}
+
+	if len(enabled) == 0 {
+		return errors.New("no valid difficulties enabled")
+	}
+	c.EnabledDifficulties = enabled
+
+	var level slog.Level
+	log_level, ok := config["log_level"]
+	if !ok {
+		return errors.New("missing log_level")
+	}
+
+	levelStr := log_level.(string)
+	err = level.UnmarshalText([]byte(levelStr))
+	if err != nil {
+		return fmt.Errorf("could not unmarshal log_level: %s", levelStr)
+	}
+
+	c.LogLevel = level
+
+	return nil
+}
+
+func loadConfig() *config {
+	configPath, err := xdg.ConfigFile("wow-auto-record/config.yaml")
+	if err != nil {
+		slog.Error("")
+		os.Exit(1)
+	}
+
+	var appConfig config
+	contents, err := os.ReadFile(configPath)
+	if err != nil {
+		appConfig := config{
+			ObsWsHost:           "localhost:4455",
+			ObsWsPass:           "",
+			WowInstallPath:      "",
+			RecordingPath:       "",
+			LogLevel:            slog.LevelInfo,
+			EnabledDifficulties: []Difficulty{RetailNormal},
+		}
+		out, err := yaml.Marshal(&appConfig)
+		if err != nil {
+			slog.Error("couldn't marshal default config", "err", err.Error())
+			os.Exit(1)
+		}
+
+		err = os.WriteFile(filepath.Join(xdg.ConfigHome, "wow-auto-record/config.yaml"), out, 0o644)
+		if err != nil {
+			slog.Error("couldn't write default config", "err", err.Error())
+			os.Exit(1)
 		}
 	}
 
-	var level slog.Level
-	logLevel := os.Getenv("LOG_LEVEL")
-	if logLevel == "" {
-		logLevel = "info"
-	}
-	err = level.UnmarshalText([]byte(logLevel))
+	err = yaml.Unmarshal(contents, &appConfig)
 	if err != nil {
-		slog.Error("could not unmarshal LOG_LEVEL", "LOG_LEVEL", logLevel)
+		slog.Error("couldn't parse config file", "err", err.Error())
 		os.Exit(1)
 	}
-	return &config{EnabledDifficulties: enabled, ObsWsHost: host, ObsWsPass: pw, WowInstallPath: wowPath, LogLevel: level, RecordingPath: recordingPath}
+
+	return &appConfig
 }
 
 func (c *config) dumpState() string {

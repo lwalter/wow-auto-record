@@ -430,10 +430,12 @@ func (t *LogWatcher) Watch() error {
 				lineNumber++
 			}
 
-			t.AddToCurrOffset(totalBytesRead)
-			t.SetLogSize(event.Name, t.logfileOffset)
-
 			file.Close()
+			t.AddToCurrOffset(totalBytesRead)
+			err = t.SetLogSize(event.Name, t.logfileOffset)
+			if err != nil {
+				slog.Error("couldn't set log size", "err", err.Error())
+			}
 
 		case err, ok := <-watcher.Errors:
 			if !ok {
