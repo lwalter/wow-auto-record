@@ -345,17 +345,17 @@ func (t *LogWatcher) Watch() error {
 					continue
 				}
 			} else if event.Op == fsnotify.Write {
-				_, offset := t.GetCurrLogAndOffset()
-				if offset == 0 {
-					// In this case its a write to an existing combat log prior to this running
-					// so we can use the file size cache to determine where to seek to initially
-					info, err := os.Stat(event.Name)
-					if err != nil {
-						slog.Error("couldn't stat file, continuing", "file", event.Name, "err", err.Error())
+				currentLog, _ := t.GetCurrLogAndOffset()
+				// In this case its a write to an existing combat log prior to this running
+				// so we can use the file size cache to determine where to seek to initially
+				if currentLog == "" {
+					size := t.GetLogSize(event.Name)
+
+					if size < 0 {
+						slog.Error("unknown log file", "file", event.Name)
 						continue
 					}
-
-					t.SetCurrLogAndOffset(event.Name, info.Size())
+					t.SetCurrLogAndOffset(event.Name, size)
 				}
 			}
 
