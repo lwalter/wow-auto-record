@@ -103,13 +103,11 @@ func (r *Recorder) isOBSRunning() bool {
 func (r *Recorder) initOBS() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var client *goobs.Client
-	var err error
-	if r.obsHost == "" {
-		client, err = goobs.New(r.obsHost)
-	} else {
-		client, err = goobs.New(r.obsHost, goobs.WithPassword(r.obsPass))
+	var opts []goobs.Option
+	if r.obsPass != "" {
+		opts = append(opts, goobs.WithPassword(r.obsPass))
 	}
+	client, err := goobs.New(r.obsHost, opts...)
 	if err != nil {
 		r.obsClient = nil
 		return err
