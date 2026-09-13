@@ -59,6 +59,24 @@ type LogWatcher struct {
 	logsizes            map[string]int64
 }
 
+// normalizeTZOffset pads a single-digit timezone hour to two digits so Go's
+// time.Parse accepts it. e.g. "18:42:48.985-7" → "18:42:48.985-07".
+func normalizeTZOffset(s string) string {
+	dot := strings.LastIndex(s, ".")
+	if dot < 0 {
+		return s
+	}
+	for i := dot + 1; i < len(s); i++ {
+		if s[i] == '+' || s[i] == '-' {
+			if len(s)-i == 2 { // sign + exactly 1 digit
+				return s[:i+1] + "0" + s[i+1:]
+			}
+			return s
+		}
+	}
+	return s
+}
+
 func NewLogline(log string) (*Logline, error) {
 	if !strings.Contains(log, EncounterStart) && !strings.Contains(log, EncounterEnd) {
 		return nil, ErrIncompatibleLogLine
@@ -68,15 +86,14 @@ func NewLogline(log string) (*Logline, error) {
 		return nil, ErrIncompatibleLogLine
 	}
 
+	timestampStr := normalizeTZOffset(parts[0])
 	layouts := []string{
-		"1/2/2006 15:04:05.000-8",
-		"1/02/2006 15:04:05.000-8",
-		"11/2/2006 15:04:05.000-8",
-		"11/02/2006 15:04:05.000-8",
+		"1/2/2006 15:04:05.999999999-07",
+		"1/2/2006 15:04:05.999999999",
 	}
 	var t *time.Time
 	for _, layout := range layouts {
-		parsed, err := time.Parse(layout, parts[0])
+		parsed, err := time.Parse(layout, timestampStr)
 		if err != nil {
 			slog.Debug("could not parse timestamp", "err", err)
 			continue
