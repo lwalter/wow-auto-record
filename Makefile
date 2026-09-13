@@ -40,11 +40,18 @@ vet:
 clean:
 	rm -rf $(BIN_DIR)
 
+.PHONY: test
+test:
+	$(GO) test ./...
+
 .PHONY: tidy
 tidy:
 	$(GO) mod tidy
 
 .PHONY: e2e
 e2e:
+ifndef WOW_INSTALL_PATH
+	$(error WOW_INSTALL_PATH must be set to run e2e tests)
+endif
 	$(GO) run e2e_tests/tests.go --wait
 
