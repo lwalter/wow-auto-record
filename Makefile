@@ -22,7 +22,6 @@ build-release:
 
 .PHONY: release
 release: clean build-release
-	$(GO) build $(GOFLAGS) -ldflags="-s -w" -o $(BIN_DIR)/$(APP_NAME) .
 	mv $(BIN_DIR)/$(APP_NAME) ~/.local/bin/
 
 .PHONY: run
