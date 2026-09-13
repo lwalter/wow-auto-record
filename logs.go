@@ -33,10 +33,11 @@ const (
 	ClassicNormal25 = 4
 	ClassicHeroic10 = 5
 	ClassicHeroic25 = 6
-	RetailNormal    = 14
-	RetailHeroic    = 15
-	RetailMythic    = 16
-	RetailLFR       = 17
+	RetailNormal     = 14
+	RetailHeroic     = 15
+	RetailMythic     = 16
+	RetailLFR        = 17
+	RetailFlexMythic = 233
 )
 
 type Logline struct {

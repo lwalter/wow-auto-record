@@ -56,7 +56,7 @@ func (c *config) MarshalYAML() (any, error) {
 			difficulties = append(difficulties, "normal")
 		case RetailHeroic, ClassicHeroic10, ClassicHeroic25:
 			difficulties = append(difficulties, "heroic")
-		case RetailMythic:
+		case RetailMythic, RetailFlexMythic:
 			difficulties = append(difficulties, "mythic")
 		case RetailLFR:
 			difficulties = append(difficulties, "lfr")
@@ -142,7 +142,7 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 					ClassicHeroic25,
 				}...)
 			case "mythic":
-				enabled = append(enabled, RetailMythic)
+				enabled = append(enabled, RetailMythic, RetailFlexMythic)
 			case "lfr":
 				enabled = append(enabled, RetailLFR)
 			default:
