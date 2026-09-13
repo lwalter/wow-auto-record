@@ -152,6 +152,7 @@ func (t *LogWatcher) DumpState() string {
 		dump = fmt.Sprintf("%s\n* Client start time: %s", dump, *start)
 	}
 	table := t.DumpTable()
+
 	if table == "" {
 		dump = fmt.Sprintf("%s\n* Log table: nil", dump)
 	} else {
@@ -381,8 +382,6 @@ func (t *LogWatcher) Watch() error {
 				slog.Error("couldn't open file for reading, continuing", "file", event.Name, "err", err.Error())
 				continue
 			}
-
-			defer file.Close()
 
 			_, currOffset := t.GetCurrLogAndOffset()
 			_, err = file.Seek(currOffset, io.SeekStart)
