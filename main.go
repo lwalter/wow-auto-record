@@ -124,9 +124,9 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 
 	enabled := []Difficulty{}
 	difficulties, ok := config["enabled_difficulties"]
-	switch v := difficulties.(type) {
-	case []string, []any:
-		for _, difficulty := range v.([]any) {
+	switch diffs := difficulties.(type) {
+	case []any:
+		for _, difficulty := range diffs {
 			switch strings.ToLower(difficulty.(string)) {
 
 			case "normal":
@@ -178,14 +178,14 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 func loadConfig() *config {
 	configPath, err := xdg.ConfigFile("wow-auto-record/config.yaml")
 	if err != nil {
-		slog.Error("")
+		slog.Error("couldn't resolve config path", "err", err.Error())
 		os.Exit(1)
 	}
 
 	var appConfig config
 	contents, err := os.ReadFile(configPath)
 	if err != nil {
-		appConfig := config{
+		defaultConfig := config{
 			ObsWsHost:           "localhost:4455",
 			ObsWsPass:           "",
 			WowInstallPath:      "",
@@ -193,7 +193,7 @@ func loadConfig() *config {
 			LogLevel:            slog.LevelInfo,
 			EnabledDifficulties: []Difficulty{RetailNormal},
 		}
-		out, err := yaml.Marshal(&appConfig)
+		out, err := yaml.Marshal(&defaultConfig)
 		if err != nil {
 			slog.Error("couldn't marshal default config", "err", err.Error())
 			os.Exit(1)
@@ -204,6 +204,9 @@ func loadConfig() *config {
 			slog.Error("couldn't write default config", "err", err.Error())
 			os.Exit(1)
 		}
+
+		slog.Info("wrote default config, edit it and restart", "path", configPath)
+		os.Exit(0)
 	}
 
 	err = yaml.Unmarshal(contents, &appConfig)
@@ -215,7 +218,7 @@ func loadConfig() *config {
 	return &appConfig
 }
 
-func (c *config) dumpState() string {
+func (c *config) DumpState() string {
 	return fmt.Sprintf("Config \n* ObsWsHost: %s\n* RecordingPath: %s\n* WoWInstallPath: %s\nEnabledDifficulties: %v\n* LogLevel: %s", c.ObsWsHost, c.RecordingPath, c.WowInstallPath, c.EnabledDifficulties, c.LogLevel)
 }
 
@@ -244,7 +247,7 @@ func main() {
 			case sig := <-usr:
 				switch sig {
 				case syscall.SIGUSR1:
-					slog.Info(config.dumpState())
+					slog.Info(config.DumpState())
 					slog.Info(watcher.DumpState())
 					slog.Info(recorder.DumpState())
 				default:
