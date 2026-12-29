@@ -88,11 +88,11 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 	c.ObsWsPass = pass.(string)
 
-	wow_install_path, ok := config["wow_install_path"]
+	wowInstallPath, ok := config["wow_install_path"]
 	if !ok {
 		return errors.New("missing wow_install_path")
 	}
-	c.WowInstallPath = wow_install_path.(string)
+	c.WowInstallPath = wowInstallPath.(string)
 
 	installDirInfo, err := os.Stat(c.WowInstallPath)
 	if err != nil {
@@ -123,7 +123,7 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 	}
 
 	enabled := []Difficulty{}
-	difficulties, ok := config["enabled_difficulties"]
+	difficulties, _ := config["enabled_difficulties"]
 	switch diffs := difficulties.(type) {
 	case []any:
 		for _, difficulty := range diffs {
@@ -159,12 +159,12 @@ func (c *config) UnmarshalYAML(unmarshal func(any) error) error {
 	c.EnabledDifficulties = enabled
 
 	var level slog.Level
-	log_level, ok := config["log_level"]
+	logLevel, ok := config["log_level"]
 	if !ok {
 		return errors.New("missing log_level")
 	}
 
-	levelStr := log_level.(string)
+	levelStr := logLevel.(string)
 	err = level.UnmarshalText([]byte(levelStr))
 	if err != nil {
 		return fmt.Errorf("could not unmarshal log_level: %s", levelStr)

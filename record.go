@@ -93,11 +93,7 @@ func (r *Recorder) isOBSRunning() bool {
 	}
 
 	_, err := r.obsClient.General.GetVersion()
-	if err != nil {
-		return false
-	}
-
-	return true
+	return err == nil
 }
 
 func (r *Recorder) initOBS() error {

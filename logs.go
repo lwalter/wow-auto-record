@@ -27,12 +27,12 @@ var (
 type Difficulty int
 
 const (
-	EncounterStart  = "ENCOUNTER_START"
-	EncounterEnd    = "ENCOUNTER_END"
-	ClassicNormal10 = 3
-	ClassicNormal25 = 4
-	ClassicHeroic10 = 5
-	ClassicHeroic25 = 6
+	EncounterStart   = "ENCOUNTER_START"
+	EncounterEnd     = "ENCOUNTER_END"
+	ClassicNormal10  = 3
+	ClassicNormal25  = 4
+	ClassicHeroic10  = 5
+	ClassicHeroic25  = 6
 	RetailNormal     = 14
 	RetailHeroic     = 15
 	RetailMythic     = 16
@@ -96,7 +96,6 @@ func NewLogline(log string) (*Logline, error) {
 	for _, layout := range layouts {
 		parsed, err := time.Parse(layout, timestampStr)
 		if err != nil {
-			slog.Debug("could not parse timestamp", "err", err)
 			continue
 		}
 		t = &parsed
