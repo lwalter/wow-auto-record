@@ -44,6 +44,10 @@ type RecordingMetadata struct {
 	Recording  string     `json:"recording"`
 }
 
+func (rm *RecordingMetadata) String() string {
+	return fmt.Sprintf("%s - %d - %s", rm.Boss, rm.Difficulty, rm.Start.Local().Format(time.DateTime))
+}
+
 type Recorder struct {
 	RecordRequestChan chan RecordRequestEvent
 	ctx               context.Context

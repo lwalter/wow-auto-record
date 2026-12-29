@@ -28,6 +28,10 @@ release: clean build-release
 run:
 	$(GO) run .
 
+.PHONY: tui
+tui:
+	@$(GO) run . tui
+
 .PHONY: fmt
 fmt:
 	$(GO) fmt ./...

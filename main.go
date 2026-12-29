@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -222,10 +223,36 @@ func (c *config) DumpState() string {
 	return fmt.Sprintf("Config \n* ObsWsHost: %s\n* RecordingPath: %s\n* WoWInstallPath: %s\nEnabledDifficulties: %v\n* LogLevel: %s", c.ObsWsHost, c.RecordingPath, c.WowInstallPath, c.EnabledDifficulties, c.LogLevel)
 }
 
+func setupLogger(w io.Writer, level slog.Level) {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})))
+}
+
 func main() {
 	config := loadConfig()
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.LogLevel}))
-	slog.SetDefault(logger)
+
+	// There may be a better way to do this...
+	if len(os.Args) > 1 && os.Args[1] == "tui" {
+		logPath, err := xdg.StateFile("wow-auto-record/tui.log")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tui:", err)
+			os.Exit(1)
+		}
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tui:", err)
+			os.Exit(1)
+		}
+		defer logFile.Close()
+		setupLogger(logFile, config.LogLevel)
+
+		if err := runTUI(config.RecordingPath); err != nil {
+			fmt.Fprintln(os.Stderr, "tui:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	setupLogger(os.Stdout, config.LogLevel)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
