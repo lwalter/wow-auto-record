@@ -3,22 +3,22 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/andreykaipov/goobs"
-	"github.com/andreykaipov/goobs/api/requests/record"
 )
 
-var (
-	ErrAlreadyInDesiredRecordingState = errors.New("OBS is already in the desired state")
-	ErrNoOutputPathReturned           = errors.New("OBS did not return an output path")
-	ErrOBSNotRunning                  = errors.New("OBS is not running")
+const (
+	obsCheckInterval = time.Second
+	obsPollInterval  = 50 * time.Millisecond
+	obsTimeout       = 10 * time.Second
+	// Kinda gross but an extra three seconds on the recording feels nice
+	recordingTail = 3 * time.Second
+	// Anything shorter is likely a reset and should be discarded
+	minRecordingLength = 3 * time.Second
 )
 
 type RecordRequest int
@@ -44,282 +44,283 @@ type RecordingMetadata struct {
 	Recording  string     `json:"recording"`
 }
 
-func (rm *RecordingMetadata) String() string {
-	return fmt.Sprintf("%s - %d - %s", rm.Boss, rm.Difficulty, rm.Start.Local().Format(time.DateTime))
+func (rm *RecordingMetadata) FormatStart() string {
+	return rm.Start.Local().Format(time.DateTime)
 }
 
+func (rm *RecordingMetadata) FormatEnd() string {
+	return rm.End.Local().Format(time.DateTime)
+}
+
+// RecorderStatus is a snapshot of the recorder
+type RecorderStatus struct {
+	Connected bool
+	Recording bool
+	Boss      string
+}
+
+// Recorder turns encounter events into OBS recordings.
 type Recorder struct {
-	RecordRequestChan chan RecordRequestEvent
-	ctx               context.Context
-	obsClient         *goobs.Client
-	obsHost           string
-	obsPass           string
-	isRecording       bool
-	recordingPath     string
-	currRecording     *RecordingMetadata
-	mu                sync.Mutex
+	events        <-chan RecordRequestEvent
+	connect       func() (obsClient, error)
+	obsHost       string
+	recordingPath string
+
+	statusMu sync.RWMutex // guards status
+	status   RecorderStatus
+
+	// Only Run and the methods it calls may touch these.
+	client obsClient // nil when disconnected
+	// nil when not recording. current.End is set once the encounter is over
+	// and current.Recording once OBS has been told to stop.
+	current *RecordingMetadata
+	tail    <-chan time.Time // nil unless waiting out recordingTail
 }
 
-func NewRecorder(ctx context.Context, recordRequestChan chan RecordRequestEvent, host, pass, recordingPath string) (*Recorder, error) {
+func NewRecorder(events <-chan RecordRequestEvent, host, pass, recordingPath string) *Recorder {
 	return &Recorder{
-		obsClient:         nil,
-		obsHost:           host,
-		obsPass:           pass,
-		RecordRequestChan: recordRequestChan,
-		recordingPath:     recordingPath,
-		ctx:               ctx,
-	}, nil
+		events:        events,
+		connect:       func() (obsClient, error) { return connectOBS(host, pass) },
+		obsHost:       host,
+		recordingPath: recordingPath,
+	}
 }
 
-func (r *Recorder) MonitorOBS() error {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if !r.isOBSRunning() {
-				err := r.initOBS()
-				if err != nil {
-					slog.Debug("could not initialize an OBS client", "err", err.Error())
-				}
+// Run handles events until ctx is cancelled, then saves any recording in progress.
+func (r *Recorder) Run(ctx context.Context) error {
+	health := time.NewTicker(obsCheckInterval)
+	defer health.Stop()
+	defer func() {
+		if r.client != nil {
+			r.client.Close()
+		}
+	}()
 
+	r.checkOBS(ctx)
+	for {
+		r.publishStatus()
+
+		select {
+		case event := <-r.events:
+			if err := r.handle(ctx, event); err != nil {
+				return err
 			}
-		case <-r.ctx.Done():
-			slog.Debug("shutting down OBS client monitoring")
+		case <-r.tail:
+			r.finish(ctx)
+		case <-health.C:
+			r.checkOBS(ctx)
+		case <-ctx.Done():
+			// ctx is already cancelled, so saving needs its own deadline to save
+			// any running recording
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), obsTimeout)
+			defer cancel()
+			r.endEncounter(time.Now())
+			r.finish(saveCtx)
 			return nil
 		}
 	}
 }
 
-func (r *Recorder) isOBSRunning() bool {
-	if r.obsClient == nil {
-		return false
+func (r *Recorder) handle(ctx context.Context, event RecordRequestEvent) error {
+	switch event.eventType {
+	case RecordRequestStart:
+		// The previous encounter is over but not saved yet, so save it now
+		if r.current != nil && !r.current.End.IsZero() {
+			r.finish(ctx)
+		}
+		r.start(ctx, event)
+	case RecordRequestSave:
+		if r.current != nil && r.current.End.IsZero() {
+			r.endEncounter(event.timestamp)
+			r.tail = time.After(recordingTail)
+		}
+	case RecordRequestStop:
+		r.endEncounter(event.timestamp)
+		r.finish(ctx)
+	default:
+		return fmt.Errorf("unknown event code received: %d", event.eventType)
 	}
-
-	_, err := r.obsClient.General.GetVersion()
-	return err == nil
-}
-
-func (r *Recorder) initOBS() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var opts []goobs.Option
-	if r.obsPass != "" {
-		opts = append(opts, goobs.WithPassword(r.obsPass))
-	}
-	client, err := goobs.New(r.obsHost, opts...)
-	if err != nil {
-		r.obsClient = nil
-		return err
-	}
-
-	r.obsClient = client
-	slog.Debug("successfully initialized OBS client")
 	return nil
 }
 
-func (r *Recorder) DumpState() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return fmt.Sprintf("Recorder\n* OBSHost: %s\n* Is recording: %t\n", r.obsHost, r.isRecording)
-}
+func (r *Recorder) start(ctx context.Context, event RecordRequestEvent) {
+	if ctx.Err() != nil {
+		return
+	}
+	if r.current != nil {
+		slog.Warn("not starting recording, already recording", "boss", *event.boss, "current", r.current.Boss)
+		return
+	}
+	if r.client == nil {
+		slog.Error("error starting recording", "err", ErrOBSNotRunning)
+		return
+	}
 
-func (r *Recorder) storeRecording(path string, stopTime time.Time) error {
-	_, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			msg := "recording doesn't exist yet, we should wait?"
-			slog.Error(msg)
-			return errors.New(msg)
-		} else {
-			slog.Error(err.Error())
-			return err
+	if err := r.client.StartRecording(); err != nil {
+		slog.Error("error starting recording", "err", err)
+		return
+	}
+	if err := r.waitForOBS(ctx, true); err != nil {
+		slog.Error("error starting recording", "err", err)
+		// It may still have started, don't leave it running with nothing to stop it
+		if _, err := r.client.StopRecording(); err != nil {
+			slog.Debug("could not stop recording after failed start", "err", err)
 		}
+		return
 	}
 
-	r.currRecording.End = stopTime
-
-	if r.currRecording.End.Sub(r.currRecording.Start) < 3*time.Second {
-		// Likely a reset, we should discard the recording
-		err := os.Remove(path)
-		if err != nil {
-			slog.Error("log is < 3 seconds, but could not delete recording", "err", err.Error())
-			return err
-		}
-
-		r.currRecording = nil
-		return nil
-	}
-
-	filename := filepath.Base(path)
-	newPath := filepath.Join(r.recordingPath, filename)
-	err = os.Rename(path, newPath)
-	if err != nil {
-		slog.Error(err.Error())
-		return err
-	}
-	slog.Debug("moved file to recording dir", "path", newPath)
-	r.currRecording.Recording = newPath
-
-	metaPath := filepath.Join(r.recordingPath, fmt.Sprintf(".meta_%s.json", r.currRecording.Start.Format("2006-01-02_15-04-05")))
-	file, err := os.Create(metaPath)
-	if err != nil {
-		slog.Error(err.Error())
-		return err
-	}
-	defer file.Close()
-	enc := json.NewEncoder(file)
-	if err := enc.Encode(r.currRecording); err != nil {
-		slog.Error(err.Error())
-		return err
-	}
-	slog.Debug("wrote metadata", "path", metaPath)
-
-	r.currRecording = nil
-
-	return nil
-}
-
-func (r *Recorder) startRecord(event RecordRequestEvent) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if r.isRecording {
-		slog.Debug("got request to start recording, already recording")
-		return ErrAlreadyInDesiredRecordingState
-	}
-
-	if !r.isOBSRunning() {
-		return ErrOBSNotRunning
-	}
-
-	_, err := r.obsClient.Record.StartRecord(&record.StartRecordParams{})
-	if err != nil {
-		return err
-	}
-
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if time.Now().After(deadline) {
-			return errors.New("timed out waiting for OBS to start recording")
-		}
-		resp, err := r.obsClient.Record.GetRecordStatus()
-		if err != nil {
-			return err
-		}
-		if resp.OutputActive {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	r.isRecording = true
-
-	r.currRecording = &RecordingMetadata{
+	r.current = &RecordingMetadata{
 		Boss:       *event.boss,
 		Start:      event.timestamp,
 		Difficulty: *event.difficulty,
 	}
-	slog.Debug("started recording")
+	slog.Debug("started recording", "boss", r.current.Boss)
+}
+
+// endEncounter notes when the encounter ended, keeping the first time it is given.
+func (r *Recorder) endEncounter(end time.Time) {
+	if r.current != nil && r.current.End.IsZero() {
+		r.current.End = end
+	}
+}
+
+// finish stops OBS and saves the recording. If OBS can't be stopped, the
+// recording stays current and checkOBS tries again.
+func (r *Recorder) finish(ctx context.Context) {
+	r.tail = nil
+	if r.current == nil {
+		return
+	}
+	if r.client == nil {
+		slog.Error("error stopping recording", "err", ErrOBSNotRunning)
+		return
+	}
+
+	if r.current.Recording == "" {
+		path, err := r.client.StopRecording()
+		if err != nil {
+			slog.Error("error stopping recording", "err", err)
+			return
+		}
+		r.current.Recording = path
+	}
+	if err := r.waitForOBS(ctx, false); err != nil {
+		slog.Error("error stopping recording", "err", err)
+		return
+	}
+
+	rec := r.current
+	r.current = nil
+	if err := r.storeRecording(rec); err != nil {
+		slog.Error("error storing recording", "path", rec.Recording, "err", err)
+	}
+}
+
+// checkOBS keeps the connection alive and brings our state back in line with OBS's.
+func (r *Recorder) checkOBS(ctx context.Context) {
+	if r.client == nil {
+		client, err := r.connect()
+		if err != nil {
+			slog.Debug("could not connect to OBS", "err", err)
+			return
+		}
+		r.client = client
+		slog.Debug("connected to OBS")
+	}
+
+	active, err := r.client.IsRecording()
+	if err != nil {
+		slog.Warn("lost connection to OBS", "err", err)
+		r.client.Close()
+		r.client = nil
+		return
+	}
+
+	switch {
+	case r.current == nil:
+	case !active && r.current.Recording == "":
+		slog.Warn("OBS stopped recording unexpectedly", "boss", r.current.Boss)
+		r.current = nil
+		r.tail = nil
+	case !r.current.End.IsZero() && r.tail == nil:
+		// An earlier finish failed
+		r.finish(ctx)
+	}
+}
+
+// waitForOBS blocks until OBS is, or is no longer, recording.
+func (r *Recorder) waitForOBS(ctx context.Context, recording bool) error {
+	ctx, cancel := context.WithTimeout(ctx, obsTimeout)
+	defer cancel()
+	poll := time.NewTicker(obsPollInterval)
+	defer poll.Stop()
+
+	for {
+		active, err := r.client.IsRecording()
+		if err != nil {
+			return err
+		}
+		if active == recording {
+			return nil
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for OBS: %w", ctx.Err())
+		}
+	}
+}
+
+// storeRecording moves a finished recording into the recording directory and
+// writes its metadata next to it.
+func (r *Recorder) storeRecording(rec *RecordingMetadata) error {
+	if rec.End.Sub(rec.Start) < minRecordingLength {
+		if err := os.Remove(rec.Recording); err != nil {
+			return fmt.Errorf("discarding short recording: %w", err)
+		}
+		slog.Debug("discarded short recording", "boss", rec.Boss)
+		return nil
+	}
+
+	newPath := filepath.Join(r.recordingPath, filepath.Base(rec.Recording))
+	if err := os.Rename(rec.Recording, newPath); err != nil {
+		return err
+	}
+	slog.Debug("moved file to recording dir", "path", newPath)
+	rec.Recording = newPath
+
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	metaPath := filepath.Join(r.recordingPath, fmt.Sprintf(".meta_%s.json", rec.Start.Format("2006-01-02_15-04-05")))
+	if err := os.WriteFile(metaPath, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	slog.Debug("wrote metadata", "path", metaPath)
 	return nil
 }
 
-func (r *Recorder) stopRecord(doWait bool) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if !r.isRecording {
-		slog.Debug("got request to stop recording, already not recording")
-		return "", ErrAlreadyInDesiredRecordingState
+func (r *Recorder) publishStatus() {
+	status := RecorderStatus{Connected: r.client != nil}
+	if r.current != nil {
+		status.Recording = true
+		status.Boss = r.current.Boss
 	}
 
-	if !r.isOBSRunning() {
-		return "", ErrOBSNotRunning
-	}
-
-	if doWait {
-		// Kinda gross but an extra three seconds on the recording feels nice
-		time.Sleep(3 * time.Second)
-	}
-
-	stopResp, err := r.obsClient.Record.StopRecord()
-	if err != nil {
-		return "", err
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if time.Now().After(deadline) {
-			return "", errors.New("timed out waiting for OBS to stop recording")
-		}
-		resp, err := r.obsClient.Record.GetRecordStatus()
-		if err != nil {
-			return "", err
-		}
-		if !resp.OutputActive {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	r.isRecording = false
-
-	if stopResp != nil {
-		r.currRecording.Recording = stopResp.OutputPath
-		return stopResp.OutputPath, nil
-	}
-
-	return "", ErrNoOutputPathReturned
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	r.status = status
 }
 
-func (r *Recorder) Record() error {
-	defer func() {
-		if r.isOBSRunning() {
-			r.obsClient.Disconnect()
-		}
-	}()
+// Status returns the latest snapshot. It is safe to call from any goroutine.
+func (r *Recorder) Status() RecorderStatus {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.status
+}
 
-	for {
-		select {
-		case event := <-r.RecordRequestChan:
-			switch event.eventType {
-			case RecordRequestStart:
-				err := r.startRecord(event)
-				if err != nil && err != ErrAlreadyInDesiredRecordingState {
-					slog.Error("error starting recording", "err", err.Error())
-				}
-
-			case RecordRequestSave:
-				output, err := r.stopRecord(true)
-				if err != nil {
-					slog.Error(err.Error())
-				} else if err := r.storeRecording(output, event.timestamp); err != nil {
-					slog.Error("error storing recording", "err", err.Error())
-				}
-			case RecordRequestStop:
-				output, err := r.stopRecord(false)
-				if err != nil {
-					if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
-						slog.Error("error stopping recording", "err", err.Error())
-					}
-				} else if output != "" {
-					if err := r.storeRecording(output, event.timestamp); err != nil {
-						slog.Error("error storing recording", "err", err.Error())
-					}
-				}
-			default:
-				return fmt.Errorf("unknown event code received: %d", event.eventType)
-			}
-		case <-r.ctx.Done():
-			output, err := r.stopRecord(false)
-			if err != nil {
-				if err != ErrAlreadyInDesiredRecordingState && err != ErrOBSNotRunning {
-					slog.Error("error stopping recording", "err", err.Error())
-				}
-			} else if output != "" {
-				if err := r.storeRecording(output, time.Now()); err != nil {
-					slog.Error("error storing recording", "err", err.Error())
-				}
-			}
-			return nil
-		}
-	}
+func (r *Recorder) DumpState() string {
+	status := r.Status()
+	return fmt.Sprintf("Recorder\n* OBSHost: %s\n* Connected: %t\n* Is recording: %t\n* Boss: %s", r.obsHost, status.Connected, status.Recording, status.Boss)
 }

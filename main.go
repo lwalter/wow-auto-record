@@ -257,12 +257,8 @@ func main() {
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 
-	watcher := NewLogWatcher(ctx, config.WowInstallPath, config.EnabledDifficulties)
-	recorder, err := NewRecorder(ctx, watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
-	if err != nil {
-		slog.Error("could not create recorder", "err", err.Error())
-		os.Exit(1)
-	}
+	watcher := NewLogWatcher(config.WowInstallPath, config.EnabledDifficulties)
+	recorder := NewRecorder(watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
 
 	usr := make(chan os.Signal, 1)
 	signal.Notify(usr, syscall.SIGUSR1)
@@ -287,10 +283,9 @@ func main() {
 		}
 	})
 
-	g.Go(watcher.MonitorWoWProcess)
-	g.Go(watcher.Watch)
-	g.Go(recorder.MonitorOBS)
-	g.Go(recorder.Record)
+	g.Go(func() error { return watcher.MonitorWoWProcess(ctx) })
+	g.Go(func() error { return watcher.Watch(ctx) })
+	g.Go(func() error { return recorder.Run(ctx) })
 
 	slog.Info("running wow-auto-record")
 

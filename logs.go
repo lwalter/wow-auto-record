@@ -51,7 +51,6 @@ type LogWatcher struct {
 	basepath            string
 	logpath             string
 	RecordRequestChan   chan RecordRequestEvent
-	ctx                 context.Context
 	start               *time.Time
 	enabledDifficulties []Difficulty
 	logfileOffset       int64
@@ -122,12 +121,11 @@ func NewLogline(log string) (*Logline, error) {
 	return logline, nil
 }
 
-func NewLogWatcher(ctx context.Context, path string, enabledDifficulties []Difficulty) *LogWatcher {
+func NewLogWatcher(path string, enabledDifficulties []Difficulty) *LogWatcher {
 	return &LogWatcher{
-		RecordRequestChan:   make(chan RecordRequestEvent),
+		RecordRequestChan:   make(chan RecordRequestEvent, 8), // buffered so a slow OBS call doesn't hold up log reading
 		enabledDifficulties: enabledDifficulties,
 		basepath:            path,
-		ctx:                 ctx,
 		logpath:             "",
 		start:               nil,
 		logsizes:            make(map[string]int64),
@@ -305,7 +303,7 @@ func (t *LogWatcher) AddToCurrOffset(amount int64) {
 	t.logfileOffset += amount
 }
 
-func (t *LogWatcher) MonitorWoWProcess() error {
+func (t *LogWatcher) MonitorWoWProcess(ctx context.Context) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -322,14 +320,14 @@ func (t *LogWatcher) MonitorWoWProcess() error {
 				}
 			}
 
-		case <-t.ctx.Done():
+		case <-ctx.Done():
 			slog.Debug("shutting down client process monitoring")
 			return nil
 		}
 	}
 }
 
-func (t *LogWatcher) Watch() error {
+func (t *LogWatcher) Watch(ctx context.Context) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
@@ -421,21 +419,21 @@ func (t *LogWatcher) Watch() error {
 				switch line.action {
 				case EncounterStart:
 					if t.IsEnabledDifficulty(line.difficulty) {
-						t.RecordRequestChan <- RecordRequestEvent{
+						t.send(ctx, RecordRequestEvent{
 							eventType:  RecordRequestStart,
 							boss:       &line.boss,
 							difficulty: &line.difficulty,
 							timestamp:  line.timestamp,
-						}
+						})
 					} else {
 						slog.Debug("not starting recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
 					}
 				case EncounterEnd:
 					if t.IsEnabledDifficulty(line.difficulty) {
-						t.RecordRequestChan <- RecordRequestEvent{
+						t.send(ctx, RecordRequestEvent{
 							eventType: RecordRequestSave,
 							timestamp: line.timestamp,
-						}
+						})
 					} else {
 						slog.Debug("not stopping recording, difficulty not enabled", "difficulty", line.difficulty, "enabled", t.enabledDifficulties)
 					}
@@ -458,7 +456,7 @@ func (t *LogWatcher) Watch() error {
 				return nil
 			}
 			return err
-		case <-t.ctx.Done():
+		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 			watchList := watcher.WatchList()
@@ -471,10 +469,10 @@ func (t *LogWatcher) Watch() error {
 				if len(watchList) > 0 {
 					slog.Debug("wow client stopped, removing log watcher")
 					watcher.Remove(watchList[0])
-					t.RecordRequestChan <- RecordRequestEvent{
+					t.send(ctx, RecordRequestEvent{
 						eventType: RecordRequestStop,
 						timestamp: time.Now(),
-					}
+					})
 				}
 			} else {
 				if len(watchList) < 1 {
@@ -497,5 +495,15 @@ func (t *LogWatcher) Watch() error {
 				}
 			}
 		}
+	}
+}
+
+// send queues event for the recorder, blocking if the queue is full. If
+// ctx is cancelled first, the event is dropped so we don't hand during
+// a shutdown.
+func (t *LogWatcher) send(ctx context.Context, event RecordRequestEvent) {
+	select {
+	case t.RecordRequestChan <- event:
+	case <-ctx.Done():
 	}
 }
