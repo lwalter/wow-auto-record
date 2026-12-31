@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -20,6 +21,9 @@ type model struct {
 	openRecordingErr  error
 	recordingPath     string
 	recordings        []RecordingMetadata
+
+	recorder  *Recorder
+	obsStatus RecorderStatus
 	// todo do I need these?
 	width  int
 	height int
@@ -42,8 +46,12 @@ func tick() tea.Cmd {
 	})
 }
 
-func newModel(recordingPath string) model {
-	m := model{recordingPath: recordingPath, loading: true}
+func newModel(recordingPath string, recorder *Recorder) model {
+	m := model{
+		recordingPath: recordingPath,
+		loading:       true,
+		recorder:      recorder,
+	}
 	columns := []table.Column{
 		{Title: "Boss", Width: 25},
 		{Title: "Difficulty", Width: 15},
@@ -164,11 +172,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.loadRecordingsErr == nil {
 			m.setRecordings(msg.recordings)
 		}
+		m.obsStatus = m.recorder.Status()
 		m.resizeTable()
 		return m, tick()
 	case recordingOpenedMsg:
 		m.openRecordingErr = msg.err
 		return m, nil
+
 	case tickMsg:
 		return m, loadRecordingsCmd(m.recordingPath)
 
@@ -213,12 +223,17 @@ func (m model) View() tea.View {
 	default:
 		fmt.Fprintf(&builder, "%s\n\n%s", m.table.View(), m.table.HelpView())
 	}
-	v := tea.NewView("Recordings: " + m.recordingPath + "\n" + builder.String() + "\n\nq: quit")
+
+	v := tea.NewView("Recordings: " + m.recordingPath + "\n" + "OBS Status: " + m.obsStatus.String() + "\n" + builder.String() + "\n\nq: quit")
 	v.AltScreen = true
 	return v
 }
 
-func runTUI(recordingPath string) error {
-	_, err := tea.NewProgram(newModel(recordingPath)).Run()
+func runTUI(ctx context.Context, recorder *Recorder) error {
+	_, err := tea.NewProgram(
+		newModel(recorder.recordingPath, recorder),
+		tea.WithContext(ctx),
+		tea.WithoutSignalHandler(),
+	).Run()
 	return err
 }

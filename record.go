@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -61,6 +62,7 @@ func (rm *RecordingMetadata) Open() error {
 		slog.Error("could not open recording", "err", err)
 		return err
 	}
+	slog.Debug("recording done playing", "recording", rm.Recording)
 	return nil
 }
 
@@ -69,6 +71,22 @@ type RecorderStatus struct {
 	Connected bool
 	Recording bool
 	Boss      string
+}
+
+func (rs *RecorderStatus) String() string {
+	var statusBuilder strings.Builder
+	isConnected := "not connected"
+	isRecording := "not recording"
+	boss := ""
+	if rs.Connected {
+		isConnected = "connected"
+	}
+	if rs.Recording {
+		isRecording = "recording"
+		boss = fmt.Sprintf(": %s", rs.Boss)
+	}
+	fmt.Fprintf(&statusBuilder, "%s   %s%s", isConnected, isRecording, boss)
+	return statusBuilder.String()
 }
 
 // Recorder turns encounter events into OBS recordings.

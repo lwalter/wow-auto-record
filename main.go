@@ -223,41 +223,34 @@ func setupLogger(w io.Writer, level slog.Level) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})))
 }
 
+func openLogFile() (*os.File, error) {
+	path, err := xdg.StateFile("wow-auto-record/recorder.log")
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
 func main() {
 	config := loadConfig()
 
-	// There may be a better way to do this...
-	if len(os.Args) > 1 && os.Args[1] == "tui" {
-		logPath, err := xdg.StateFile("wow-auto-record/tui.log")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "tui:", err)
-			os.Exit(1)
-		}
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "tui:", err)
-			os.Exit(1)
-		}
-		defer logFile.Close()
-		setupLogger(logFile, config.LogLevel)
-
-		if err := runTUI(config.RecordingPath); err != nil {
-			fmt.Fprintln(os.Stderr, "tui:", err)
-			os.Exit(1)
-		}
-		return
+	logFile, err := openLogFile()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "couldn't open log file:", err)
+		os.Exit(1)
 	}
+	defer logFile.Close()
+	setupLogger(logFile, config.LogLevel)
 
-	setupLogger(os.Stdout, config.LogLevel)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 
-	watcher := NewLogWatcher(config.WowInstallPath, config.EnabledDifficulties)
-	recorder := NewRecorder(watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
-
 	usr := make(chan os.Signal, 1)
 	signal.Notify(usr, syscall.SIGUSR1)
+
+	watcher := NewLogWatcher(config.WowInstallPath, config.EnabledDifficulties)
+	recorder := NewRecorder(watcher.RecordRequestChan, config.ObsWsHost, config.ObsWsPass, config.RecordingPath)
 
 	// Handle SIGUSR1 to dump internal state for troubleshooting
 	g.Go(func() error {
@@ -283,12 +276,18 @@ func main() {
 	g.Go(func() error { return watcher.Watch(ctx) })
 	g.Go(func() error { return recorder.Run(ctx) })
 
-	slog.Info("running wow-auto-record")
-
-	<-ctx.Done()
-	if err := g.Wait(); err == nil {
-		slog.Info("stopped wow-auto-record")
-	} else {
-		slog.Error("couldn't gracefully exit", "err", err.Error())
+	slog.Info("running wow-auto-record recorder")
+	tuiErr := runTUI(ctx, recorder)
+	cancel()
+	err = g.Wait()
+	if err == nil && !errors.Is(tuiErr, context.Canceled) {
+		err = tuiErr
 	}
+
+	if err != nil {
+		slog.Error("wow-auto-record failed", "err", err)
+		fmt.Fprintln(os.Stderr, "wow-auto-record:", err)
+		os.Exit(1)
+	}
+	slog.Info("stopped wow-auto-record")
 }
