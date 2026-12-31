@@ -2,13 +2,13 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/table"
 	tea "charm.land/bubbletea/v2"
@@ -34,37 +34,63 @@ type recordingOpenedMsg struct {
 	err error
 }
 
-var ErrNoRecordings = errors.New("no records found")
+type tickMsg time.Time
 
-func newModel(recordingPath string) model {
-	return model{recordingPath: recordingPath, loading: true}
+func tick() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
 }
 
-func (m *model) initTable() error {
-	if len(m.recordings) == 0 {
-		return ErrNoRecordings
-	}
-
+func newModel(recordingPath string) model {
+	m := model{recordingPath: recordingPath, loading: true}
 	columns := []table.Column{
-		{Title: "Boss", Width: 15},
+		{Title: "Boss", Width: 25},
 		{Title: "Difficulty", Width: 15},
-		{Title: "Pull Time", Width: 15},
+		{Title: "Pull Time", Width: 25},
 	}
 
-	rows := []table.Row{}
-	for _, r := range m.recordings {
-		row := table.Row{
-			r.Boss, r.Difficulty.String(), r.FormatStart(),
-		}
-		rows = append(rows, row)
-	}
 	m.table = table.New(
 		table.WithColumns(columns),
-		table.WithRows(rows),
 		table.WithFocused(true),
 	)
 
-	return nil
+	return m
+}
+
+func (m *model) rows() []table.Row {
+	rows := make([]table.Row, len(m.recordings))
+	for i, r := range m.recordings {
+		row := table.Row{
+			r.Boss, r.Difficulty.String(), r.FormatStart(),
+		}
+		rows[i] = row
+	}
+	return rows
+}
+
+func (m *model) calculateCursorPosition(recs []RecordingMetadata) int {
+	cursor := m.table.Cursor()
+	if len(m.recordings) == 0 {
+		return 0
+	}
+
+	selected := m.recordings[cursor]
+	cursor = slices.IndexFunc(recs, func(r RecordingMetadata) bool {
+		return r.Recording == selected.Recording
+	})
+
+	if cursor == -1 {
+		return 0
+	}
+	return cursor
+}
+
+func (m *model) setRecordings(recordings []RecordingMetadata) {
+	cursor := m.calculateCursorPosition(recordings)
+	m.recordings = recordings
+	m.table.SetRows(m.rows())
+	m.table.SetCursor(cursor)
 }
 
 func (m *model) resizeTable() {
@@ -91,14 +117,11 @@ func loadRecordings(dir string) ([]RecordingMetadata, error) {
 		var meta RecordingMetadata
 		if err := json.Unmarshal(data, &meta); err != nil {
 			// could not deserialize current file, skip it and keep the rest
-			slog.Warn("skipping unreadable metadata", "file", file.Name(), "err", err)
 			continue
 		}
 
-		_, err = os.Stat(meta.Recording)
-		if err != nil {
+		if _, err := os.Stat(meta.Recording); err != nil {
 			// File might not exist or invalid permissions, lets omit this from the TUI
-			slog.Warn("skipping unavailable recording", "file", file.Name(), "err", err)
 			continue
 		}
 
@@ -118,8 +141,6 @@ func loadRecordingsCmd(dir string) tea.Cmd {
 		recs, err := loadRecordings(dir)
 		if err != nil {
 			slog.Error("couldn't load recordings", "dir", dir, "err", err)
-		} else {
-			slog.Debug("loaded recordings", "count", len(recs))
 		}
 		return recordingsLoadedMsg{recordings: recs, err: err}
 	}
@@ -140,20 +161,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case recordingsLoadedMsg:
 		m.loading = false
 		m.loadRecordingsErr = msg.err
-		if msg.err != nil {
-			// todo handle add an error field to the model
-			break
+		if m.loadRecordingsErr == nil {
+			m.setRecordings(msg.recordings)
 		}
-		m.recordings = msg.recordings
-		m.initTable()
 		m.resizeTable()
+		return m, tick()
 	case recordingOpenedMsg:
 		m.openRecordingErr = msg.err
-		if msg.err != nil {
-			// todo handle add an error field to the model
-			break
-		}
 		return m, nil
+	case tickMsg:
+		return m, loadRecordingsCmd(m.recordingPath)
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -164,7 +182,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "enter":
-			slog.Debug("hit enter")
 			i := m.table.Cursor()
 			if i < 0 || i >= len(m.recordings) {
 				return m, nil
@@ -176,6 +193,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// Ensures key presses are passed to the table
 	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
 	return m, cmd
