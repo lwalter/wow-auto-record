@@ -52,16 +52,12 @@ func (c *config) MarshalYAML() (any, error) {
 
 	difficulties := []string{}
 	for _, difficulty := range c.EnabledDifficulties {
-		switch difficulty {
-		case RetailNormal, ClassicNormal10, ClassicNormal25:
-			difficulties = append(difficulties, "normal")
-		case RetailHeroic, ClassicHeroic10, ClassicHeroic25:
-			difficulties = append(difficulties, "heroic")
-		case RetailMythic, RetailFlexMythic:
-			difficulties = append(difficulties, "mythic")
-		case RetailLFR:
-			difficulties = append(difficulties, "lfr")
+		val, ok := difficultyGroups[difficulty]
+		if !ok {
+			slog.Error("unknown difficulty")
+			continue
 		}
+		difficulties = append(difficulties, strings.ToLower(val))
 	}
 	out["enabled_difficulties"] = difficulties
 

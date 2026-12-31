@@ -40,6 +40,26 @@ const (
 	RetailFlexMythic = 233
 )
 
+var difficultyGroups = map[Difficulty]string{
+	ClassicNormal10:  "Normal",
+	ClassicNormal25:  "Normal",
+	ClassicHeroic10:  "Heroic",
+	ClassicHeroic25:  "Heroic",
+	RetailNormal:     "Normal",
+	RetailHeroic:     "Heroic",
+	RetailMythic:     "Mythic",
+	RetailLFR:        "LFR",
+	RetailFlexMythic: "Mythic",
+}
+
+func (d Difficulty) String() string {
+	if group, ok := difficultyGroups[d]; ok {
+		return group
+	}
+
+	return fmt.Sprintf("Unknown (%d)", int(d))
+}
+
 type Logline struct {
 	timestamp  time.Time
 	boss       string

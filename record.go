@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -50,6 +51,17 @@ func (rm *RecordingMetadata) FormatStart() string {
 
 func (rm *RecordingMetadata) FormatEnd() string {
 	return rm.End.Local().Format(time.DateTime)
+}
+
+func (rm *RecordingMetadata) Open() error {
+	slog.Debug("opening recording", "path", rm.Recording)
+	cmd := exec.Command("xdg-open", rm.Recording)
+	err := cmd.Run()
+	if err != nil {
+		slog.Error("could not open recording", "err", err)
+		return err
+	}
+	return nil
 }
 
 // RecorderStatus is a snapshot of the recorder
